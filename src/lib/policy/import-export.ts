@@ -52,10 +52,6 @@ export function policyImportSections(): readonly PolicyImportSection[] {
   return POLICY_IMPORT_SECTIONS;
 }
 
-function unique(values: readonly string[]): string[] {
-  return [...new Set(values)];
-}
-
 /** Merge only the chosen rule groups; unselected groups come from the active editor policy. */
 export function mergePolicyImportSections(
   activePolicy: PolicyConfig,
@@ -63,7 +59,7 @@ export function mergePolicyImportSections(
   sections: readonly PolicyImportSection[],
 ): PolicyConfig {
   const merged = structuredClone(activePolicy);
-  for (const section of unique([...sections])) {
+  for (const section of new Set(sections)) {
     if (POLICY_IMPORT_SECTIONS.includes(section)) {
       merged[section] = [...importedPolicy[section]];
     }
