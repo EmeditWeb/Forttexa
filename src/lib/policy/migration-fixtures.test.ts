@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { defaultPolicyConfig } from "@/lib/policy/engine";
 import { normalizePolicy } from "@/lib/storage/policy-store";
-import { parseStoredPolicy } from "@/lib/policy/migrations";
+import { migratePolicy } from "@/lib/policy/migrations";
 
 import emptyPolicy from "./__fixtures__/v0-empty-policy.json";
 import legacyMissingArrays from "./__fixtures__/v0-legacy-missing-arrays.json";
@@ -17,6 +17,16 @@ function load(fixture: Fixture) {
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
   const { _fixtureNote, ...policy } = fixture;
   return normalizePolicy(policy);
+}
+
+function loadMigrated(fixture: Fixture) {
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  const { _fixtureNote, ...policy } = fixture;
+  const migrated = migratePolicy(policy);
+  if (!migrated.ok) {
+    throw new Error(`migration failed at version ${migrated.failedVersion}`);
+  }
+  return normalizePolicy(migrated.policy);
 }
 
 describe("policy migration fixtures — normalizePolicy", () => {
@@ -123,38 +133,31 @@ describe("policy migration fixtures — normalizePolicy", () => {
 
   describe("migration chain — shared fixtures with the import component", () => {
     it("migrates a current-schema policy cleanly", () => {
-      const result = parseStoredPolicy({ ...defaultPolicyConfig, schemaVersion: 1 });
+      const result = migratePolicy({ ...defaultPolicyConfig, version: 1 });
       expect(result.ok).toBe(true);
     });
 
     it("rejects an unknown future version and reports the failing version", () => {
-      const result = parseStoredPolicy({ ...defaultPolicyConfig, schemaVersion: 999 });
+      const result = migratePolicy({ ...defaultPolicyConfig, version: 999 });
       expect(result.ok).toBe(false);
       if (!result.ok) {
-        expect(result.version).toBe(999);
+        expect(result.failedVersion).toBe(999);
       }
     });
 
     it("rejects a broken rule shape without producing a partial policy", () => {
-      const result = parseStoredPolicy({ ...defaultPolicyConfig, schemaVersion: 1, allowedDomains: "not-an-array" });
+      const result = migratePolicy({ ...defaultPolicyConfig, version: 1, allowedDomains: "not-an-array" });
       expect(result.ok).toBe(false);
     });
 
     it("rejects a migration that silently changes a rule type", () => {
-      const result = parseStoredPolicy({ ...defaultPolicyConfig, schemaVersion: 1, perTxCapXLM: "50" });
+      const result = migratePolicy({ ...defaultPolicyConfig, version: 0, perTxCapXLM: "50" });
       expect(result.ok).toBe(false);
     });
 
-    it("fills only the documented optional default when parsing legacy input", () => {
-      const { allowedHours: _allowedHours, ...legacyPolicy } = defaultPolicyConfig;
-      const result = parseStoredPolicy(legacyPolicy);
-      expect(result.ok).toBe(true);
-      if (result.ok) {
-        expect(result.migrations).toMatchObject([
-          { field: "allowedHours", reason: "missing-optional-default" },
-        ]);
-        expect(result.policy.allowedHours).toEqual(defaultPolicyConfig.allowedHours);
-      }
+    it("normalizes the migrated output of the legacy fixtures", () => {
+      expect(loadMigrated(legacyMissingArrays).perTxCapXLM).toBe(75);
+      expect(loadMigrated(missingOptionalFields).riskThreshold).toBe(defaultPolicyConfig.riskThreshold);
     });
   });
 

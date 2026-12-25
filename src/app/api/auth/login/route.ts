@@ -130,10 +130,7 @@ export async function POST(request: NextRequest) {
         route: "/api/auth/login",
         startedAtMs,
         status: challengeResult.code === "invalid_signature" ? 401 : 400,
-        body: {
-          error: challengeErrorMessage(challengeResult.code),
-          code: challengeResult.code,
-        },
+        body: { error: challengeErrorMessage(challengeResult.code) },
         headers: {
           ...rateLimitHeaders(rate),
           ...(failure?.justLocked ? { "Retry-After": String(failure.retryAfterSeconds) } : {}),

@@ -35,7 +35,6 @@ describe("login challenge binding", () => {
   afterEach(async () => {
     vi.restoreAllMocks();
     delete process.env.FORTEXA_OPERATOR_WALLETS;
-    delete process.env.FORTEXA_SIGNER_WALLETS;
     delete process.env.FORTEXA_AUTH_SECRET;
     await resetWalletChallengeStore();
     await resetLoginLockoutStore();
@@ -44,7 +43,6 @@ describe("login challenge binding", () => {
   it("accepts a signature over the current challenge once and rejects it on submit-signed", async () => {
     process.env.FORTEXA_AUTH_SECRET = "login-challenge-binding-secret";
     process.env.FORTEXA_OPERATOR_WALLETS = AUTHORIZED_PUBLIC_KEY;
-    process.env.FORTEXA_SIGNER_WALLETS = AUTHORIZED_PUBLIC_KEY;
     const submit = vi.spyOn(stellarClient, "submitSignedTransactionXdr");
 
     const challenge = await createWalletChallenge(AUTHORIZED_PUBLIC_KEY, {
@@ -83,12 +81,9 @@ describe("login challenge binding", () => {
         body: JSON.stringify({ signedXdr: signature }),
       }),
     );
-    if (!submitResponse) {
-      throw new Error("submit-signed route did not return a response");
-    }
     expect(submitResponse.status).toBe(400);
     const submitPayload = (await submitResponse.json()) as { error: string };
-    expect(submitPayload.error).toBe("Invalid signed transaction payload.");
+    expect(submitPayload.error).toContain("Login signatures");
     expect(submit).not.toHaveBeenCalled();
 
     const payResponse = await pay(

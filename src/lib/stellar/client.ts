@@ -88,19 +88,18 @@ export function decodeSignedXdrSourceAccount(signedXdr: string): SignedXdrSource
     return { ok: false, reason: "malformed" };
   }
 
-  const isFeeBump = decoded instanceof FeeBumpTransaction;
-  const transaction: Transaction = isFeeBump
-    ? (decoded as FeeBumpTransaction).innerTransaction
-    : (decoded as Transaction);
+  if (decoded instanceof FeeBumpTransaction) {
+    decoded = decoded.innerTransaction;
+  }
 
-  const operation = transaction.operations.length === 1 ? transaction.operations[0] : undefined;
-  const memoValue = transaction.memo?.type === "text" ? transaction.memo.value : undefined;
+  const operation = decoded.operations.length === 1 ? decoded.operations[0] : undefined;
+  const memoValue = decoded.memo.type === "text" ? decoded.memo.value : undefined;
   const payment = operation?.type === "payment" && operation.asset.isNative()
     ? {
         destination: operation.destination,
         amountXLM: operation.amount,
         asset: "native" as const,
-        memo: memoValue == null
+        memo: memoValue === undefined
           ? undefined
           : typeof memoValue === "string"
             ? memoValue
@@ -110,8 +109,8 @@ export function decodeSignedXdrSourceAccount(signedXdr: string): SignedXdrSource
 
   return {
     ok: true,
-    sourceAccount: transaction.source,
-    isFeeBump,
+    sourceAccount: decoded.source,
+    isFeeBump: false,
     payment,
   };
 }

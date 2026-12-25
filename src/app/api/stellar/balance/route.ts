@@ -6,6 +6,7 @@ import { checkBlocklist } from "@/lib/security/blocklist";
 import { securityHeadersForRequest } from "@/lib/security/headers";
 import { getNativeBalance } from "@/lib/stellar/client";
 import { resolveStellarNetworkConfig } from "@/lib/stellar/network-config";
+import { parseXlmToStroops } from "@/lib/stellar/stroops";
 import {
   HorizonErrorCategory,
   getHorizonRecoveryPlan,
@@ -79,6 +80,11 @@ export async function GET(request: NextRequest) {
 
   try {
     const balance = await getNativeBalance(publicKey);
+    const parsed = typeof balance === "string" ? parseXlmToStroops(balance) : null;
+    if (!parsed || !parsed.ok) {
+      throw new Error("Failed to load balance.");
+    }
+    const observedAt = new Date().toISOString();
     return NextResponse.json({
       configured: true,
       userId,
@@ -87,6 +93,8 @@ export async function GET(request: NextRequest) {
       network,
       publicKey,
       balance,
+      balanceStroops: parsed.stroops.toString(),
+      observedAt,
     }, { headers: securityHeadersForRequest(request) });
   } catch (error) {
     const failureStatus =

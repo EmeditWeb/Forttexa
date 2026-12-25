@@ -52,42 +52,13 @@ export function decisionAmountStroops(amountXLM: number): string | null {
   return stroops === null ? null : stroops.toString();
 }
 
-function paymentComparisonFailure(
-  action: AgentAction,
-  policy: PolicyConfig,
-  payment?: PaymentComparison,
-): string | undefined {
-  if (!payment) return undefined;
-  if (payment.asset !== "native") return "UNSUPPORTED_ASSET";
-  if (payment.network && payment.network !== "testnet") return "UNSUPPORTED_NETWORK";
-  if (!payment.destination.startsWith("G") || payment.destination.length !== 56) {
-    return "INVALID_DESTINATION";
-  }
-
-  const paymentAmount = readAmountStroops(payment.amount);
-  const actionAmount = readAmountStroops(action.amountXLM);
-  if (paymentAmount === null || actionAmount === null || paymentAmount !== actionAmount) {
-    return "PAYMENT_AMOUNT_MISMATCH";
-  }
-
-  if (
-    policy.memoRequiredDestinations?.includes(payment.destination) &&
-    !payment.memo?.trim()
-  ) {
-    return "MEMO_REQUIRED_MISSING";
-  }
-
-  return undefined;
-}
-
 export async function evaluateDecision(
   action: AgentAction,
   policy: PolicyConfig,
   usage: DailyUsage,
-  payment?: PaymentComparison,
+  _payment?: PaymentComparison,
 ): Promise<DecisionResult> {
   const policyResult = evaluatePolicy(action, policy, usage);
-  const paymentFailure = paymentComparisonFailure(action, policy, payment);
   // The analyzer and the blocklist are independent checks: an allow is only
   // possible when both allow the destination. A deny from either blocks.
   const [security, blocklist] = await Promise.all([
@@ -98,10 +69,8 @@ export async function evaluateDecision(
   const analyzerDeny = security.findings.find(
     (finding) => finding.severity === "high",
   );
-  const denyReasonCode =
-    paymentFailure ?? analyzerDeny?.code ?? blocklist.reasonCode ?? undefined;
-  const securityDeny =
-    Boolean(paymentFailure) || Boolean(analyzerDeny) || !blocklist.allow;
+  const denyReasonCode = analyzerDeny?.code ?? blocklist.reasonCode ?? undefined;
+  const securityDeny = Boolean(analyzerDeny) || !blocklist.allow;
   const mediumSecurityFinding = security.findings.some(
     (finding) => finding.severity === "medium",
   );
@@ -142,7 +111,6 @@ export async function evaluateDecision(
     ...(denyReasonCode ? { reasonCode: denyReasonCode } : {}),
   };
 
-  result.primaryRuleId = getPrimaryRuleId(result);
   result.explanation = decideExplanation(result);
 
   return result;

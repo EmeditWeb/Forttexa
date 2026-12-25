@@ -15,6 +15,10 @@ import {
   type SimulationReport,
   type SimulationSource,
 } from "@/lib/decision/simulate";
+import type {
+  RollbackConflictComparisonResult,
+  RollbackConflictReason,
+} from "@/lib/decision/rollback-conflicts";
 import {
   mergePolicyThreeWay,
   POLICY_MERGE_FIELDS,
@@ -25,13 +29,18 @@ import {
 } from "@/lib/policy/merge";
 import {
   applyValidateResponse,
-  buildValidationDisplayErrors,
+  buildValidationSummary,
   canActivateDraft,
   draftIsBlockedByFailedValidation,
+  policyFieldControlId,
+  policySectionId,
   serializePolicyDraft,
+  summaryNavigationTarget,
   INITIAL_POLICY_VALIDATION_GATE,
+  type PolicyEditorTarget,
   type PolicyFieldErrors,
   type PolicyValidationGate,
+  type ValidationSummaryEntry,
 } from "@/lib/policy/activation";
 import {
   previewBulkEdit,
@@ -95,7 +104,7 @@ type PolicyResponse = {
   version?: number;
   error?: string;
   code?: string;
-  details?: { fieldErrors?: PolicyFieldErrors };
+  details?: { formErrors?: string[]; fieldErrors?: PolicyFieldErrors };
 };
 
 type PolicyConflictResponse = {
@@ -264,6 +273,25 @@ export function PolicyEditor({
   const [previewingRollback, setPreviewingRollback] = useState(false);
   const [validationGate, setValidationGate] = useState<PolicyValidationGate>(INITIAL_POLICY_VALIDATION_GATE);
   const [serverNetworkMatches, setServerNetworkMatches] = useState<boolean | null>(null);
+  const [conflictComparison, setConflictComparison] = useState<RollbackConflictComparisonResult | null>(null);
+  const [compareStatus, setCompareStatus] = useState<string | null>(null);
+  const [comparingConflicts, setComparingConflicts] = useState(false);
+  const [openSections, setOpenSections] = useState<Record<string, boolean>>({
+    limits: true,
+    allowedDomains: true,
+    blockedDomains: true,
+    allowedTools: true,
+    blockedTools: true,
+    hours: true,
+    memoDestinations: true,
+  });
+  // Mutable box: lets the latest validation request win, and lets a response
+  // detect that the draft changed (for example, a conflicting row was removed)
+  // while validation was in flight.
+  const [validationTracker] = useState<{ seq: number; latestDraftKey: string | null }>({
+    seq: 0,
+    latestDraftKey: null,
+  });
   const [conflictRemoval, setConflictRemoval] = useState<ConflictRemoval | null>(null);
   // Read-only trace panel state. It never touches the draft fields above.
   const [ruleQuery, setRuleQuery] = useState("");
@@ -417,7 +445,8 @@ export function PolicyEditor({
   }
 
   /** Serialized current draft — binds any validation result to the exact document it checked. */
-  const currentDraftKey = policy ? serializePolicyDraft(buildDraftPolicy(policy)) : null;
+  const currentDraftPolicy = policy ? buildDraftPolicy(policy) : null;
+  const currentDraftKey = currentDraftPolicy ? serializePolicyDraft(currentDraftPolicy) : null;
   /** Activate must stay disabled while validation failed for this exact draft. */
   const activateBlocked = draftIsBlockedByFailedValidation(validationGate, currentDraftKey);
   /** Activation is only possible after the validate route accepted this exact draft. */
@@ -455,6 +484,7 @@ export function PolicyEditor({
   const staleDrafts = visibleDraftRecovery?.stale ?? [];
 
   function jumpToOccurrence({ field, row }: PolicyConflictOccurrence) {
+    setOpenSections((prev) => ({ ...prev, [field]: true }));
     const input = document.getElementById(policyListInputId(field)) as HTMLTextAreaElement | null;
     if (!input) return;
 
@@ -474,6 +504,7 @@ export function PolicyEditor({
 
     const before = listDraft[occurrence.field];
     const after = removePolicyRow(before, occurrence.row);
+    invalidateSimulation();
     listSetters[occurrence.field](after);
     setConflictRemoval({ occurrence, before, after });
     // The pressed button disappears with its row; keep keyboard focus in the panel.
@@ -483,11 +514,96 @@ export function PolicyEditor({
   function undoRemoval() {
     if (writeDisabled || !undoableRemoval) return;
 
+    invalidateSimulation();
     listSetters[undoableRemoval.occurrence.field](undoableRemoval.before);
     setConflictRemoval(null);
     document.getElementById(POLICY_CONFLICTS_TITLE_ID)?.focus();
   }
 
+  // Keep the latest draft key readable by an in-flight validation response.
+  validationTracker.latestDraftKey = currentDraftKey;
+  /** Error summary for the visible gate; stale validation results are hidden. */
+  const validationSummary = policy ? buildValidationSummary(visibleValidationGate, policy) : [];
+
+  function isSectionOpen(section: string): boolean {
+    return openSections[section] ?? true;
+  }
+
+  function toggleSection(section: string) {
+    setOpenSections((prev) => ({ ...prev, [section]: !(prev[section] ?? true) }));
+  }
+
+  function focusPolicyTarget(target: PolicyEditorTarget) {
+    if (typeof document === "undefined" || !target.controlId) return;
+    const controlId = target.controlId;
+    const focus = () => {
+      const element = document.getElementById(controlId);
+      if (element && typeof (element as HTMLElement).focus === "function") {
+        (element as HTMLElement).focus();
+      }
+    };
+    focus();
+    if (typeof window !== "undefined" && typeof window.setTimeout === "function") {
+      window.setTimeout(focus, 0);
+    }
+  }
+
+  /** Open the owning section and focus the affected control for one summary entry. */
+  function navigateToValidationError(entry: ValidationSummaryEntry) {
+    if (entry.target.sectionId !== "unknown") {
+      setOpenSections((prev) => ({ ...prev, [entry.target.sectionId]: true }));
+    }
+    focusPolicyTarget(entry.target);
+  }
+
+  function handleSummaryKeyDown(event: { key: string; preventDefault: () => void }, index: number) {
+    const next = summaryNavigationTarget(index, event.key, validationSummary.length);
+    if (next === null) return;
+    event.preventDefault();
+    if (typeof document !== "undefined" && typeof document.querySelector === "function") {
+      const nextItem = document.querySelector(`[data-validation-error-index="${next}"]`);
+      if (nextItem && typeof (nextItem as HTMLElement).focus === "function") {
+        (nextItem as HTMLElement).focus();
+      }
+    }
+  }
+
+  function updateMemoDestination(index: number, value: string) {
+    invalidateSimulation();
+    setPolicy((prev) =>
+      prev
+        ? {
+            ...prev,
+            memoRequiredDestinations: (prev.memoRequiredDestinations ?? []).map((item, itemIndex) =>
+              itemIndex === index ? value : item,
+            ),
+          }
+        : prev,
+    );
+  }
+
+  function addMemoDestination() {
+    invalidateSimulation();
+    setPolicy((prev) =>
+      prev
+        ? { ...prev, memoRequiredDestinations: [...(prev.memoRequiredDestinations ?? []), ""] }
+        : prev,
+    );
+  }
+
+  function removeMemoDestination(index: number) {
+    invalidateSimulation();
+    setPolicy((prev) =>
+      prev
+        ? {
+            ...prev,
+            memoRequiredDestinations: (prev.memoRequiredDestinations ?? []).filter(
+              (_, itemIndex) => itemIndex !== index,
+            ),
+          }
+        : prev,
+    );
+  }
   const invalidateSimulation = useCallback(() => {
     simulationRequestId.current += 1;
     setSimulationLifecycle({ status: "idle" });
@@ -808,6 +924,8 @@ export function PolicyEditor({
     }
 
     const draftKey = serializePolicyDraft(buildDraftPolicy(policy));
+    validationTracker.seq += 1;
+    const requestSeq = validationTracker.seq;
     setValidationGate({ ...INITIAL_POLICY_VALIDATION_GATE, status: "validating", draftKey });
     try {
       const response = await fetch("/api/policy/validate", {
@@ -816,10 +934,18 @@ export function PolicyEditor({
         body: JSON.stringify({ policy: buildDraftPolicy(policy) }),
       });
       const payload = (await response.json().catch(() => ({}))) as unknown;
+      // Discard stale responses: a newer request or any draft edit (for example,
+      // removing a conflicting row) invalidates this result.
+      if (requestSeq !== validationTracker.seq || draftKey !== validationTracker.latestDraftKey) {
+        return false;
+      }
       const gate = applyValidateResponse(draftKey, response.ok, payload);
       setValidationGate(gate);
       return gate.status === "valid";
     } catch (error) {
+      if (requestSeq !== validationTracker.seq || draftKey !== validationTracker.latestDraftKey) {
+        return false;
+      }
       const gate = applyValidateResponse(draftKey, false, {
         errors: [error instanceof Error ? error.message : "Unexpected validation error."],
       });
@@ -1074,6 +1200,56 @@ export function PolicyEditor({
       setStatus(error instanceof Error ? error.message : "Unexpected rollback error.");
     } finally {
       setLoading(false);
+    }
+  }
+
+  /**
+   * Read-only comparison of rollback conflicts for the two selected versions.
+   * Neither version is activated; the result only shows redacted ids.
+   */
+  async function compareRollbackConflicts() {
+    if (diffA === null || diffB === null || diffA === diffB) return;
+
+    setComparingConflicts(true);
+    setCompareStatus(null);
+    setConflictComparison(null);
+    try {
+      const response = await fetch("/api/policy/rollback/compare", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ baseVersion: diffA, candidateVersion: diffB }),
+      });
+      const payload = (await response.json().catch(() => ({}))) as
+        | RollbackConflictComparisonResult
+        | { error?: string };
+
+      if ("status" in payload && payload.status === "missing-revisions") {
+        setConflictComparison(payload);
+        setCompareStatus(
+          `Missing revision(s): ${payload.missingVersions.join(", ")}. Nothing was compared or activated.`,
+        );
+        return;
+      }
+
+      if (!response.ok || !("status" in payload) || payload.status !== "ok") {
+        setConflictComparison(null);
+        setCompareStatus(
+          ("error" in payload && payload.error) || "Rollback conflict comparison failed.",
+        );
+        return;
+      }
+
+      setConflictComparison(payload);
+      setCompareStatus(
+        `Compared v${payload.baseVersion} → v${payload.candidateVersion}: ${payload.counts.new} new, ${payload.counts.resolved} resolved, ${payload.counts.changed} changed. Nothing was activated.`,
+      );
+    } catch (error) {
+      setConflictComparison(null);
+      setCompareStatus(
+        error instanceof Error ? error.message : "Unexpected rollback conflict comparison error.",
+      );
+    } finally {
+      setComparingConflicts(false);
     }
   }
 
@@ -1423,6 +1599,88 @@ export function PolicyEditor({
         </Alert>
       ) : null}
 
+      <section id={policySectionId("limits")} data-section="limits" aria-label="Caps and thresholds">
+        <Card>
+          <CardHeader>
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <CardTitle>Policy Engine Rules</CardTitle>
+                <CardDescription>Edit active deterministic controls used by the decision engine.</CardDescription>
+              </div>
+              <Button
+                variant="ghost"
+                size="sm"
+                aria-expanded={isSectionOpen("limits")}
+                aria-controls={policySectionId("limits")}
+                onClick={() => toggleSection("limits")}
+              >
+                {isSectionOpen("limits") ? "Hide section" : "Show section"}
+              </Button>
+            </div>
+          </CardHeader>
+          <CardContent className="grid gap-3 md:grid-cols-2 xl:grid-cols-4" hidden={!isSectionOpen("limits")}>
+            <div className="rounded-xl bg-[hsl(var(--muted)/0.35)] p-3">
+              <p className="text-sm text-[hsl(var(--muted-foreground))]">Current version</p>
+              <p className="text-lg font-semibold">{version ?? "-"}</p>
+            </div>
+            <div className="rounded-xl bg-[hsl(var(--muted)/0.35)] p-3">
+              <label className="text-sm text-[hsl(var(--muted-foreground))]" htmlFor={policyFieldControlId("perTxCapXLM")}>Per-transaction cap</label>
+              <Input
+                id={policyFieldControlId("perTxCapXLM")}
+                data-testid="per-tx-cap-input"
+                type="number"
+                value={policy?.perTxCapXLM ?? 0}
+                disabled={writeDisabled}
+                onChange={(event) => {
+                  invalidateSimulation();
+                  setPolicy((prev) => (prev ? { ...prev, perTxCapXLM: Number(event.target.value) || 0 } : prev));
+                }}
+              />
+            </div>
+            <div className="rounded-xl bg-[hsl(var(--muted)/0.35)] p-3">
+              <label className="text-sm text-[hsl(var(--muted-foreground))]" htmlFor={policyFieldControlId("dailyCapXLM")}>Daily spending cap</label>
+              <Input
+                id={policyFieldControlId("dailyCapXLM")}
+                data-testid="daily-cap-input"
+                type="number"
+                value={policy?.dailyCapXLM ?? 0}
+                disabled={writeDisabled}
+                onChange={(event) => {
+                  invalidateSimulation();
+                  setPolicy((prev) => (prev ? { ...prev, dailyCapXLM: Number(event.target.value) || 0 } : prev));
+                }}
+              />
+            </div>
+            <div className="rounded-xl bg-[hsl(var(--muted)/0.35)] p-3">
+              <label className="text-sm text-[hsl(var(--muted-foreground))]" htmlFor={policyFieldControlId("maxToolCallsPerDay")}>Max tool calls/day</label>
+              <Input
+                id={policyFieldControlId("maxToolCallsPerDay")}
+                type="number"
+                value={policy?.maxToolCallsPerDay ?? 0}
+                disabled={writeDisabled}
+                onChange={(event) => {
+                  invalidateSimulation();
+                  setPolicy((prev) => (prev ? { ...prev, maxToolCallsPerDay: Number(event.target.value) || 0 } : prev));
+                }}
+              />
+            </div>
+            <div className="rounded-xl bg-[hsl(var(--muted)/0.35)] p-3">
+              <label className="text-sm text-[hsl(var(--muted-foreground))]" htmlFor={policyFieldControlId("riskThreshold")}>Risk score threshold</label>
+              <Input
+                id={policyFieldControlId("riskThreshold")}
+                type="number"
+                value={policy?.riskThreshold ?? 0}
+                disabled={writeDisabled}
+                onChange={(event) => {
+                  invalidateSimulation();
+                  setPolicy((prev) => (prev ? { ...prev, riskThreshold: Number(event.target.value) || 0 } : prev));
+                }}
+              />
+            </div>
+          </CardContent>
+        </Card>
+      </section>
+
       {restorableDraft ? (
         <Alert
           className="border-sky-500/40 bg-sky-500/10"
@@ -1521,152 +1779,183 @@ export function PolicyEditor({
         </Alert>
       ) : null}
 
-      <Card>
-        <CardHeader>
-          <CardTitle>Policy Engine Rules</CardTitle>
-          <CardDescription>Edit active deterministic controls used by the decision engine.</CardDescription>
-        </CardHeader>
-        <CardContent className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
-          <div className="rounded-xl bg-[hsl(var(--muted)/0.35)] p-3">
-            <p className="text-sm text-[hsl(var(--muted-foreground))]">Current version</p>
-            <p className="text-lg font-semibold">{version ?? "-"}</p>
-          </div>
-          <div className="rounded-xl bg-[hsl(var(--muted)/0.35)] p-3">
-            <p className="text-sm text-[hsl(var(--muted-foreground))]">Per-transaction cap</p>
-            <Input
-              data-testid="per-tx-cap-input"
-              type="number"
-              value={policy?.perTxCapXLM ?? 0}
-              disabled={writeDisabled}
-              onChange={(event) => {
-                invalidateSimulation();
-                setPolicy((prev) => (prev ? { ...prev, perTxCapXLM: Number(event.target.value) || 0 } : prev));
-              }}
-            />
-          </div>
-          <div className="rounded-xl bg-[hsl(var(--muted)/0.35)] p-3">
-            <p className="text-sm text-[hsl(var(--muted-foreground))]">Daily spending cap</p>
-            <Input
-              data-testid="daily-cap-input"
-              type="number"
-              value={policy?.dailyCapXLM ?? 0}
-              disabled={writeDisabled}
-              onChange={(event) => {
-                invalidateSimulation();
-                setPolicy((prev) => (prev ? { ...prev, dailyCapXLM: Number(event.target.value) || 0 } : prev));
-              }}
-            />
-          </div>
-          <div className="rounded-xl bg-[hsl(var(--muted)/0.35)] p-3">
-            <p className="text-sm text-[hsl(var(--muted-foreground))]">Max tool calls/day</p>
-            <Input
-              type="number"
-              value={policy?.maxToolCallsPerDay ?? 0}
-              disabled={writeDisabled}
-              onChange={(event) => {
-                invalidateSimulation();
-                setPolicy((prev) => (prev ? { ...prev, maxToolCallsPerDay: Number(event.target.value) || 0 } : prev));
-              }}
-            />
-          </div>
-          <div className="rounded-xl bg-[hsl(var(--muted)/0.35)] p-3">
-            <p className="text-sm text-[hsl(var(--muted-foreground))]">Risk score threshold</p>
-            <Input
-              type="number"
-              value={policy?.riskThreshold ?? 0}
-              disabled={writeDisabled}
-              onChange={(event) => {
-                invalidateSimulation();
-                setPolicy((prev) => (prev ? { ...prev, riskThreshold: Number(event.target.value) || 0 } : prev));
-              }}
-            />
-          </div>
-        </CardContent>
-      </Card>
 
       <section className="grid gap-4 lg:grid-cols-2">
+        {(
+          [
+            { key: "allowedDomains", title: "Allowed domains", value: allowedDomains, setValue: setAllowedDomains },
+            { key: "blockedDomains", title: "Blocked domains", value: blockedDomains, setValue: setBlockedDomains },
+            { key: "allowedTools", title: "Allowed tools", value: allowedTools, setValue: setAllowedTools },
+            { key: "blockedTools", title: "Blocked tools", value: blockedTools, setValue: setBlockedTools },
+          ] as const
+        ).map((field) => (
+          <section
+            key={field.key}
+            id={policySectionId(field.key)}
+            data-section={field.key}
+          >
+            <Card>
+              <CardHeader>
+                <div className="flex items-start justify-between gap-2">
+                  <CardTitle>{field.title}</CardTitle>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    aria-expanded={isSectionOpen(field.key)}
+                    aria-controls={policySectionId(field.key)}
+                    onClick={() => toggleSection(field.key)}
+                  >
+                    {isSectionOpen(field.key) ? "Hide section" : "Show section"}
+                  </Button>
+                </div>
+              </CardHeader>
+              <CardContent
+                hidden={!isSectionOpen(field.key)}
+                tabIndex={-1}
+                className="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring)/0.4)]"
+              >
+                <textarea
+                  id={policyListInputId(field.key)}
+                  aria-label={POLICY_LIST_LABELS[field.key]}
+                  className="min-h-32 w-full rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.4)] px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring)/0.4)]"
+                  value={field.value}
+                  disabled={writeDisabled}
+                  onChange={(event) => {
+                    invalidateSimulation();
+                    field.setValue(event.target.value);
+                  }}
+                />
+              </CardContent>
+            </Card>
+          </section>
+        ))}
+      </section>
+
+      <section
+        id={policySectionId("hours")}
+        data-section="hours"
+        aria-label="Allowed hours"
+      >
         <Card>
           <CardHeader>
-            <CardTitle>Allowed domains</CardTitle>
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <CardTitle>Allowed hours</CardTitle>
+                <CardDescription>Operation window used by the policy engine (UTC hours, 0-23).</CardDescription>
+              </div>
+              <Button
+                variant="ghost"
+                size="sm"
+                aria-expanded={isSectionOpen("hours")}
+                aria-controls={policySectionId("hours")}
+                onClick={() => toggleSection("hours")}
+              >
+                {isSectionOpen("hours") ? "Hide section" : "Show section"}
+              </Button>
+            </div>
           </CardHeader>
-          <CardContent
-            tabIndex={-1}
-            className="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring)/0.4)]"
-          >
-            <textarea
-              id={policyListInputId("allowedDomains")}
-              aria-label={POLICY_LIST_LABELS.allowedDomains}
-              className="min-h-32 w-full rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.4)] px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring)/0.4)]"
-              value={allowedDomains}
-              disabled={writeDisabled}
-              onChange={(event) => {
-                invalidateSimulation();
-                setAllowedDomains(event.target.value);
-              }}
-            />
+          <CardContent className="grid gap-3 md:grid-cols-2" hidden={!isSectionOpen("hours")}>
+            <div className="rounded-xl bg-[hsl(var(--muted)/0.35)] p-3">
+              <label className="text-sm text-[hsl(var(--muted-foreground))]" htmlFor={policyFieldControlId("allowedHours.start")}>Start hour</label>
+              <Input
+                id={policyFieldControlId("allowedHours.start")}
+                type="number"
+                min={0}
+                max={23}
+                value={policy?.allowedHours?.start ?? 0}
+                disabled={writeDisabled}
+                onChange={(event) => {
+                  invalidateSimulation();
+                  setPolicy((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          allowedHours: {
+                            start: Number(event.target.value) || 0,
+                            end: prev.allowedHours?.end ?? 0,
+                          },
+                        }
+                      : prev,
+                  );
+                }}
+              />
+            </div>
+            <div className="rounded-xl bg-[hsl(var(--muted)/0.35)] p-3">
+              <label className="text-sm text-[hsl(var(--muted-foreground))]" htmlFor={policyFieldControlId("allowedHours.end")}>End hour</label>
+              <Input
+                id={policyFieldControlId("allowedHours.end")}
+                type="number"
+                min={0}
+                max={23}
+                value={policy?.allowedHours?.end ?? 0}
+                disabled={writeDisabled}
+                onChange={(event) => {
+                  invalidateSimulation();
+                  setPolicy((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          allowedHours: {
+                            start: prev.allowedHours?.start ?? 0,
+                            end: Number(event.target.value) || 0,
+                          },
+                        }
+                      : prev,
+                  );
+                }}
+              />
+            </div>
           </CardContent>
         </Card>
+      </section>
+
+      <section
+        id={policySectionId("memoDestinations")}
+        data-section="memoDestinations"
+        aria-label="Memo-required destinations"
+      >
         <Card>
           <CardHeader>
-            <CardTitle>Blocked domains</CardTitle>
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <CardTitle>Memo-required destinations</CardTitle>
+                <CardDescription>Stellar destinations that block payments without a memo.</CardDescription>
+              </div>
+              <Button
+                variant="ghost"
+                size="sm"
+                aria-expanded={isSectionOpen("memoDestinations")}
+                aria-controls={policySectionId("memoDestinations")}
+                onClick={() => toggleSection("memoDestinations")}
+              >
+                {isSectionOpen("memoDestinations") ? "Hide section" : "Show section"}
+              </Button>
+            </div>
           </CardHeader>
-          <CardContent
-            tabIndex={-1}
-            className="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring)/0.4)]"
-          >
-            <textarea
-              id={policyListInputId("blockedDomains")}
-              aria-label={POLICY_LIST_LABELS.blockedDomains}
-              className="min-h-32 w-full rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.4)] px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring)/0.4)]"
-              value={blockedDomains}
-              disabled={writeDisabled}
-              onChange={(event) => {
-                invalidateSimulation();
-                setBlockedDomains(event.target.value);
-              }}
-            />
-          </CardContent>
-        </Card>
-        <Card>
-          <CardHeader>
-            <CardTitle>Allowed tools</CardTitle>
-          </CardHeader>
-          <CardContent
-            tabIndex={-1}
-            className="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring)/0.4)]"
-          >
-            <textarea
-              id={policyListInputId("allowedTools")}
-              aria-label={POLICY_LIST_LABELS.allowedTools}
-              className="min-h-32 w-full rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.4)] px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring)/0.4)]"
-              value={allowedTools}
-              disabled={writeDisabled}
-              onChange={(event) => {
-                invalidateSimulation();
-                setAllowedTools(event.target.value);
-              }}
-            />
-          </CardContent>
-        </Card>
-        <Card>
-          <CardHeader>
-            <CardTitle>Blocked tools</CardTitle>
-          </CardHeader>
-          <CardContent
-            tabIndex={-1}
-            className="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring)/0.4)]"
-          >
-            <textarea
-              id={policyListInputId("blockedTools")}
-              aria-label={POLICY_LIST_LABELS.blockedTools}
-              className="min-h-32 w-full rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.4)] px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring)/0.4)]"
-              value={blockedTools}
-              disabled={writeDisabled}
-              onChange={(event) => {
-                invalidateSimulation();
-                setBlockedTools(event.target.value);
-              }}
-            />
+          <CardContent className="space-y-2" hidden={!isSectionOpen("memoDestinations")}>
+            {(policy?.memoRequiredDestinations ?? []).map((destination, index) => (
+              <div key={index} className="flex items-center gap-2">
+                <Input
+                  id={policyFieldControlId(`memoRequiredDestinations.${index}`)}
+                  aria-label={`Memo-required destination ${index + 1}`}
+                  value={destination}
+                  disabled={writeDisabled}
+                  onChange={(event) => updateMemoDestination(index, event.target.value)}
+                />
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={writeDisabled}
+                  aria-label={`Remove memo-required destination ${index + 1}`}
+                  onClick={() => removeMemoDestination(index)}
+                >
+                  Remove
+                </Button>
+              </div>
+            ))}
+            <Button variant="outline" size="sm" disabled={writeDisabled} onClick={addMemoDestination}>
+              Add destination
+            </Button>
           </CardContent>
         </Card>
       </section>
@@ -2012,6 +2301,33 @@ export function PolicyEditor({
             </p>
           ) : null}
 
+          {diffA !== null && diffB !== null && diffA !== diffB ? (
+            <div className="pt-2">
+              <Button
+                data-testid="compare-conflicts-button"
+                variant="outline"
+                size="sm"
+                disabled={comparingConflicts}
+                onClick={() => void compareRollbackConflicts()}
+              >
+                {comparingConflicts
+                  ? "Comparing rollback conflicts..."
+                  : `Compare rollback conflicts (v${diffA} vs v${diffB})`}
+              </Button>
+            </div>
+          ) : null}
+
+          {compareStatus ? (
+            <Alert className="border-[hsl(var(--accent)/0.2)] bg-[hsl(var(--accent)/0.05)]">
+              <AlertTitle>Rollback conflict comparison</AlertTitle>
+              <AlertDescription>{compareStatus}</AlertDescription>
+            </Alert>
+          ) : null}
+
+          {conflictComparison ? (
+            <RollbackConflictComparisonView result={conflictComparison} />
+          ) : null}
+
           {rollbackPreviewStatus ? (
             <Alert className="border-[hsl(var(--accent)/0.2)] bg-[hsl(var(--accent)/0.05)]">
               <AlertTitle>Rollback preview</AlertTitle>
@@ -2292,13 +2608,28 @@ export function PolicyEditor({
           <AlertTitle>Validation failed — activation is disabled</AlertTitle>
           <AlertDescription>
             <p>
-              The validate route rejected this draft. The errors below are returned by the API and shown
-              unmodified.
+              The validate route rejected this draft. Select an error below to open its section and focus
+              the affected control. Server messages are shown unmodified.
             </p>
-            <ul className="mt-2 list-disc space-y-1 pl-4">
-              {buildValidationDisplayErrors(visibleValidationGate).map((error) => (
-                <li key={error} className="break-words font-mono text-xs">
-                  {error}
+            <ul className="mt-2 space-y-1" data-testid="policy-validation-summary">
+              {validationSummary.map((entry, index) => (
+                <li key={`${entry.path ?? "error"}-${index}`}>
+                  <button
+                    type="button"
+                    data-testid={`validation-error-${index}`}
+                    data-validation-error-index={index}
+                    data-error-path={entry.path ?? ""}
+                    className="w-full rounded px-2 py-1 text-left font-mono text-xs break-words hover:bg-red-500/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring))]"
+                    onClick={() => navigateToValidationError(entry)}
+                    onKeyDown={(event) => handleSummaryKeyDown(event, index)}
+                  >
+                    {entry.display}
+                    <span className="ml-2 font-sans text-[10px] uppercase tracking-wide text-red-300/80">
+                      {entry.target.kind === "unknown"
+                        ? "Unmapped field"
+                        : `Go to ${entry.target.sectionId}`}
+                    </span>
+                  </button>
                 </li>
               ))}
             </ul>
@@ -2464,6 +2795,107 @@ export function PolicyEditor({
           {updatedAt ? ` Last updated: ${updatedAt}` : ""}
         </AlertDescription>
       </Alert>
+    </div>
+  );
+}
+
+// ── RollbackConflictComparisonView ──────────────────────────────────────────
+
+const CONFLICT_REASON_LABEL: Record<RollbackConflictReason, string> = {
+  ROLLBACK_WOULD_BLOCK: "Would block",
+  ROLLBACK_WOULD_REQUIRE_APPROVAL: "Would require approval",
+};
+
+const CLASSIFICATION_ORDER = ["new", "resolved", "changed"] as const;
+
+/** Read-only view of rollback conflicts across two candidate revisions. */
+function RollbackConflictComparisonView({ result }: { result: RollbackConflictComparisonResult }) {
+  if (result.status === "missing-revisions") {
+    return (
+      <div
+        data-testid="rollback-conflict-comparison"
+        role="status"
+        className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-sm"
+      >
+        <p className="font-medium">Comparison unavailable — missing revision(s)</p>
+        <p className="text-[hsl(var(--muted-foreground))]">
+          Revision(s) {result.missingVersions.join(", ")} are not available in this account&apos;s policy
+          history, so no conflict comparison was produced.
+        </p>
+      </div>
+    );
+  }
+
+  if (result.conflicts.length === 0) {
+    return (
+      <div
+        data-testid="rollback-conflict-comparison"
+        role="status"
+        className="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.2)] p-3 text-sm"
+      >
+        <p className="font-medium">
+          No rollback conflicts differ between v{result.baseVersion} and v{result.candidateVersion}.
+        </p>
+        <p className="text-[hsl(var(--muted-foreground))]">
+          Both revisions were evaluated against the same in-flight snapshot. Nothing was activated.
+        </p>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      data-testid="rollback-conflict-comparison"
+      role="status"
+      className="space-y-3 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.2)] p-3 text-sm"
+    >
+      <p className="font-medium">
+        Rollback conflicts: v{result.baseVersion} → v{result.candidateVersion}
+      </p>
+      <div className="grid gap-2 sm:grid-cols-3">
+        {CLASSIFICATION_ORDER.map((classification) => (
+          <div
+            key={classification}
+            data-testid={`conflict-count-${classification}`}
+            className="rounded-lg bg-[hsl(var(--muted)/0.35)] px-3 py-2"
+          >
+            <p className="text-xs uppercase tracking-wide text-[hsl(var(--muted-foreground))]">
+              {classification}
+            </p>
+            <p className="text-lg font-semibold">{result.counts[classification]}</p>
+            <p className="text-xs text-[hsl(var(--muted-foreground))]">
+              {CONFLICT_REASON_LABEL.ROLLBACK_WOULD_BLOCK}:{" "}
+              {result.reasonCounts[classification].ROLLBACK_WOULD_BLOCK} ·{" "}
+              {CONFLICT_REASON_LABEL.ROLLBACK_WOULD_REQUIRE_APPROVAL}:{" "}
+              {result.reasonCounts[classification].ROLLBACK_WOULD_REQUIRE_APPROVAL}
+            </p>
+          </div>
+        ))}
+      </div>
+      <ul className="space-y-1">
+        {result.conflicts.map((change) => {
+          const effective = change.candidate ?? change.base;
+          return (
+            <li
+              key={change.paymentId}
+              className="flex flex-wrap items-center gap-2 rounded-lg border border-[hsl(var(--border))] px-2 py-1 font-mono text-xs"
+            >
+              <span className="font-sans font-semibold">{change.paymentId}</span>
+              <span className="rounded bg-[hsl(var(--muted)/0.4)] px-1.5 py-0.5">
+                {change.classification}
+              </span>
+              {effective ? (
+                <span>
+                  {effective.reasonCode} [{effective.ruleIds.join(", ")}]
+                </span>
+              ) : null}
+            </li>
+          );
+        })}
+      </ul>
+      <p className="text-xs text-[hsl(var(--muted-foreground))]">
+        Read-only comparison. Neither revision was activated.
+      </p>
     </div>
   );
 }

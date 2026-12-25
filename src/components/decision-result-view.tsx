@@ -1,4 +1,6 @@
 import { DecisionBadge } from "@/components/decision-badge";
+import { ScenarioTemplatePanel } from "@/components/scenario-template-panel";
+import type { AgentAction } from "@/lib/types/domain";
 
 export type EngineDecisionResult = {
   decision: "APPROVE" | "WARN" | "REQUIRE_APPROVAL" | "BLOCK";
@@ -53,7 +55,14 @@ export function engineReasonCodes(result: EngineDecisionResult): string[] {
  * unchanged, only secret material in free text is redacted. A missing result
  * renders the empty state, never an allow.
  */
-export function DecisionResultView({ result }: { result: EngineDecisionResult | null | undefined }) {
+export function DecisionResultView({
+  result,
+  action,
+}: {
+  result: EngineDecisionResult | null | undefined;
+  /** Evaluated action, used to build a sanitized reusable scenario template. */
+  action?: AgentAction | null;
+}) {
   if (!result || !result.decision) {
     return (
       <p data-testid="decision-empty" className="text-sm text-[hsl(var(--muted-foreground))]">
@@ -106,6 +115,7 @@ export function DecisionResultView({ result }: { result: EngineDecisionResult | 
       {result.decision === "BLOCK" ? (
         <p className="text-sm text-rose-300">Execution blocked. Select a different intent to continue.</p>
       ) : null}
+      {action ? <ScenarioTemplatePanel action={action} decision={result.decision} /> : null}
     </div>
   );
 }

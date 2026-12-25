@@ -7,6 +7,7 @@ vi.mock("@/lib/storage/paths", () => {
   return {
     getFortexaStoreDir: () => dir,
     getFortexaStorePath: (fileName: string) => path.join(dir, fileName),
+    resolveContainedStorePath: async (fileName: string) => path.join(dir, fileName),
   };
 });
 

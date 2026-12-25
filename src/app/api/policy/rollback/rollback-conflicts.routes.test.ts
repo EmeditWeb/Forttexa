@@ -48,7 +48,12 @@ const auditFixture: Record<string, AuditEntry[]> = {
   ],
 };
 
-const policyVersions: Record<number, PolicyConfig> = { 1: conflictingCandidate, 2: cleanCandidate };
+const dailyCappedCandidate: PolicyConfig = { ...activePolicy, perTxCapXLM: 250, dailyCapXLM: 100 };
+const policyVersions: Record<number, PolicyConfig> = {
+  1: conflictingCandidate,
+  2: cleanCandidate,
+  4: dailyCappedCandidate,
+};
 let active = { policy: activePolicy, version: 3 };
 
 const rollbackPolicyVersion = vi.fn(async (targetVersion: number) => {
@@ -83,6 +88,7 @@ vi.mock("@/lib/security/analyzer", () => ({
 import { POST as previewPOST } from "@/app/api/policy/rollback/preview/route";
 import { POST as rollbackPOST } from "@/app/api/policy/rollback/route";
 import { AUTH_COOKIE_KEY, createSessionToken } from "@/lib/auth/session";
+import { getDailyUsage } from "@/lib/storage/audit-store";
 import { findRollbackConflicts, type RollbackConflict } from "@/lib/decision/rollback-conflicts";
 
 function operatorCookie() {
@@ -118,6 +124,11 @@ describe("rollback preview and rollback share one conflict check", () => {
   beforeEach(() => {
     active = { policy: activePolicy, version: 3 };
     rollbackPolicyVersion.mockClear();
+    vi.mocked(getDailyUsage).mockResolvedValue({
+      spentXLM: 0,
+      toolCalls: 0,
+      lastUpdated: "2026-09-01T00:00:00.000Z",
+    });
   });
 
   it("lists a conflicting in-flight allow in preview and rollback rejects the same ids", async () => {
@@ -150,6 +161,37 @@ describe("rollback preview and rollback share one conflict check", () => {
     expect(applied.status).toBe(200);
     expect(rollbackPolicyVersion).toHaveBeenCalledWith(2);
     expect(active.policy).toBe(cleanCandidate);
+  });
+
+  it("live rollback counts prior daily spending once with the pending payment", async () => {
+    // Daily usage already contains both pending payments (50 + 5 = 55).
+    // At 100 total usage, prior spending is 45: 45 + 50 <= 100 and 45 + 5 <= 100.
+    // Counting a pending payment twice would reject this rollback.
+    vi.mocked(getDailyUsage).mockResolvedValue({
+      spentXLM: 100,
+      toolCalls: 2,
+      lastUpdated: "2026-09-01T00:00:00.000Z",
+    });
+    const atCap = await rollback(4);
+    expect(atCap.status).toBe(200);
+    expect(atCap.body.conflicts ?? []).toEqual([]);
+
+    // At 125 total usage, prior spending is 70 and each pending payment alone
+    // still fits the 100 cap, but prior spending plus the payment exceeds it.
+    active = { policy: activePolicy, version: 3 };
+    rollbackPolicyVersion.mockClear();
+    vi.mocked(getDailyUsage).mockResolvedValue({
+      spentXLM: 125,
+      toolCalls: 2,
+      lastUpdated: "2026-09-01T00:00:00.000Z",
+    });
+    const rejected = await rollback(4);
+    expect(rejected.status).toBe(409);
+    expect(rejected.body.conflicts).toEqual([
+      { paymentId: "pay-large", ruleIds: ["DAILY_CAP_EXCEEDED"], reasonCode: "ROLLBACK_WOULD_REQUIRE_APPROVAL" },
+      { paymentId: "pay-small", ruleIds: ["DAILY_CAP_EXCEEDED"], reasonCode: "ROLLBACK_WOULD_REQUIRE_APPROVAL" },
+    ]);
+    expect(rollbackPolicyVersion).not.toHaveBeenCalled();
   });
 
   it("redacts conflicts down to ids", async () => {

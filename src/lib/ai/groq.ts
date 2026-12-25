@@ -82,29 +82,6 @@ export function parseAgentPlanFromContent(content: PlanCompletionContent): Agent
     throw new PlanError(PLAN_ERRORS.SCHEMA_MISMATCH);
   }
 
-  const normalizedTool = result.data.action.tool?.trim().toLowerCase();
-  if (
-    normalizedTool &&
-    defaultPolicyConfig.blockedTools.some(
-      (tool) => tool.toLowerCase() === normalizedTool,
-    )
-  ) {
-    throw new PlanError(PLAN_ERRORS.UNSAFE_TOOL);
-  }
-
-  const normalizedDomain = result.data.action.domain.trim().toLowerCase().replace(/\.$/, "");
-  if (
-    defaultPolicyConfig.blockedDomains.some((domain) => {
-      const normalizedBlockedDomain = domain.toLowerCase();
-      return (
-        normalizedDomain === normalizedBlockedDomain ||
-        normalizedDomain.endsWith(`.${normalizedBlockedDomain}`)
-      );
-    })
-  ) {
-    throw new PlanError(PLAN_ERRORS.UNSAFE_DOMAIN);
-  }
-
   return result.data;
 }
 

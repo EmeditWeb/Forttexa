@@ -83,7 +83,7 @@ describe("classifyPolicyDocument on the stored fixtures", () => {
 
   it("classifies every fixture file, so a new fixture cannot go unexamined", () => {
     const files = readdirSync(FIXTURES).filter((n) => n.endsWith(".json"));
-    expect(files).toHaveLength(13);
+    expect(files).toHaveLength(11);
     for (const name of files) {
       expect(["current", "migratable", "rejected"]).toContain(classifyPolicyDocument(fixture(name)).status);
     }

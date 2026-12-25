@@ -210,3 +210,11 @@ describe("PublicKeyField", () => {
     expect(html).not.toContain("Copied");
   });
 });
+
+describe("wallet status card reconciliation (#80)", () => {
+  it("loads the card module with the reconciliation hook connected", async () => {
+    const mod = await import("@/components/wallet-status-card");
+    expect(mod).toBeTruthy();
+    expect(typeof mod.WalletActionsPanel).toBe("function");
+  });
+});

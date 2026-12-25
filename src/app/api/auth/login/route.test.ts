@@ -3,7 +3,6 @@ import { NextRequest } from "next/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { AUTH_COOKIE_KEY } from "@/lib/auth/session";
-import { buildSecurityHeaders } from "@/lib/security/headers";
 import { hashSep53Message, resetWalletChallengeStore } from "@/lib/auth/wallet-challenge";
 import {
   isLoginLocked,
@@ -108,9 +107,8 @@ describe("/api/auth/login challenge-signature flow", () => {
     const second = await login(loginRequest(body));
 
     expect(second.status).toBe(400);
-    const payload = (await second.json()) as { error: string; code: string };
-    expect(payload.error).toContain("invalid or expired");
-    expect(payload.code).toBe("missing");
+    const payload = (await second.json()) as { error: string };
+    expect(payload.error).contain("already used");
   });
 
   it("rejects expired challenges", async () => {
@@ -122,7 +120,7 @@ describe("/api/auth/login challenge-signature flow", () => {
     const challenge = await issueChallenge(AUTHORIZED_PUBLIC_KEY);
     const signature = signSep53Message(AUTHORIZED_SECRET, challenge.message);
 
-    vi.advanceTimersByTime(61_000);
+    vi.advanceTimesBy(61_000);
 
     const response = await login(
       loginRequest({
@@ -287,7 +285,7 @@ describe("/api/auth/login challenge-signature flow", () => {
 
       process.env.FORTEXA_AUTH_SECRET = "login-route-test-secret";
       process.env.FORTEXA_OPERATOR_WALLETS = AUTHORIZED_PUBLIC_KEY;
-      process.env.FORTEXA_AUTH_MAX_ATTEMPTS = "2";
+      process.env.FORTEXA_AUTH_MAX_ATTEMPS = "2";
       process.env.FORTEXA_AUTH_LOCK_MINUTES = "1";
 
       const userId = `wallet:${AUTHORIZED_PUBLIC_KEY}`;

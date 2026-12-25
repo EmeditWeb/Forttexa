@@ -3,6 +3,7 @@ import path from "node:path";
 import {
   STELLAR_PUBLIC_NETWORK_PASSPHRASE,
   STELLAR_TESTNET_NETWORK_PASSPHRASE,
+  getStellarHorizonUrl,
   inferStellarNetworkFromHorizonUrl,
 } from "@/lib/stellar/network";
 import { productionBlocklistUrlProblem } from "@/lib/security/blocklist";
@@ -147,7 +148,12 @@ export function checkProductionReadiness(
   }
 
   if (horizonUrl && !hasEmbeddedCredentials(horizonUrl)) {
-    const inferredNetwork = inferStellarNetworkFromHorizonUrl(horizonUrl);
+    const inferredNetwork = inferStellarNetworkFromHorizonUrl(
+      getStellarHorizonUrl({
+        ...env,
+        STELLAR_HORIZON_URL: horizonUrl,
+      } as NodeJS.ProcessEnv)
+    );
 
     if (inferredNetwork === "testnet") {
       addIssue(

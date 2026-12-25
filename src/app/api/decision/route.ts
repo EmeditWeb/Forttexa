@@ -1,9 +1,9 @@
+import { readJsonBody } from "@/lib/http/read-json-body";
 import { randomUUID } from "node:crypto";
 import { NextRequest } from "next/server";
 
 import { requireAuth } from "@/lib/auth/require-auth";
 import { decisionAmountStroops, evaluateDecision } from "@/lib/decision/engine";
-import { readJsonBody } from "@/lib/http/read-json-body";
 import { jsonWithRequestContext } from "@/lib/observability/http";
 import {
   getRequestLogContext,
@@ -15,9 +15,7 @@ import { readinessBlockResponse } from "@/lib/readiness/guard";
 import { recordDecisionOutcome } from "@/lib/observability/metrics";
 import { redactSensitiveFields } from "@/lib/observability/redact";
 import { demoScenarios } from "@/lib/scenarios/seed";
-import { enforceRequestGate, gateErrorHeaders } from "@/lib/security/enforcement-gate";
 import { rateLimitHeaders } from "@/lib/security/rate-limit";
-import { logValidationFailure } from "@/lib/validation/errors";
 import {
   appendAuditEntry,
   consumeUsage,
@@ -32,16 +30,17 @@ import { decisionRequestSchema } from "@/lib/validation/schemas";
 export async function POST(request: NextRequest) {
   const startedAtMs = Date.now();
   const context = getRequestLogContext(request, "/api/decision");
-  // Read the body before consuming the rate budget so the gate can check the
-  // requested destination against the blocklist in the same atomic step.
-  const bodyResult = await readJsonBody(request);
-  const rawBody = bodyResult.ok ? bodyResult.data : {};
+  let requestBody: unknown;
   const respond: typeof jsonWithRequestContext = (incoming, input) =>
     jsonWithRequestContext(incoming, {
       ...input,
       logExchange: true,
-      requestBody: rawBody,
+      requestBody,
     });
+
+  // Read the body before consuming the rate budget so the gate can check the
+  // requested destination against the blocklist in the same atomic step.
+  const rawBody = (await request.json().catch(() => ({}))) as unknown;
 
   const rawDestination =
     typeof rawBody === "object" && rawBody !== null
@@ -66,7 +65,7 @@ export async function POST(request: NextRequest) {
     actionDomain: typeof rawActionDomain === "string" ? rawActionDomain : undefined,
   });
 
-  if (!gate.ok) {
+  if (!rate.ok) {
     logWarn("Decision route rate limited", context);
     return respond(request, {
       route: "/api/decision",
@@ -82,16 +81,6 @@ export async function POST(request: NextRequest) {
 
   const rate = gate.rate;
 
-  if (!bodyResult.ok) {
-    return respond(request, {
-      route: "/api/decision",
-      startedAtMs,
-      status: bodyResult.status,
-      body: { error: bodyResult.error },
-      headers: rateLimitHeaders(rate),
-    });
-  }
-
   try {
     const auth = requireAuth(request, { allowedRoles: ["operator", "signer"] });
 
@@ -102,34 +91,8 @@ export async function POST(request: NextRequest) {
 
     const userId = auth.session.userId;
 
-    const wallet = await getUserWallet(userId);
-    if (!wallet) {
-      return respond(request, {
-        route: "/api/decision",
-        startedAtMs,
-        status: 401,
-        body: { error: "No active wallet mapping found for this user." },
-        headers: rateLimitHeaders(rate),
-      });
-    }
-    if ("expired" in wallet) {
-      return respond(request, {
-        route: "/api/decision",
-        startedAtMs,
-        status: 401,
-        body: { error: "Session wallet mapping has expired." },
-        headers: rateLimitHeaders(rate),
-      });
-    }
-
-    const notReady = await readinessBlockResponse(
-      request,
-      "/api/decision",
-      startedAtMs,
-      rateLimitHeaders(rate),
-    );
-    if (notReady) return notReady;
-
+    const rawBody = (await request.json().catch(() => ({}))) as unknown;
+    requestBody = rawBody;
     const parsedBody = decisionRequestSchema.safeParse(rawBody);
 
     if (!parsedBody.success) {
@@ -172,15 +135,15 @@ export async function POST(request: NextRequest) {
     // Shared engine path (same function simulate uses): include asset,
     // amount, destination, and memo in the allow/deny comparison whenever the
     // caller supplies a payment quote. No transaction is built here.
-    const quoteInput = body.paymentQuoteInput;
+    const quoteInput = body.paymentQuote ?? body.paymentQuoteInput;
     const payment = quoteInput
-      ? {
+      ? buildPaymentComparisonFromQuoteInput({
           destination: quoteInput.destination,
           memo: quoteInput.memo,
           network: quoteInput.network,
           asset: quoteInput.asset,
-          amount: action.amountXLM,
-        }
+          amountXLM: action.amountXLM,
+        })
       : undefined;
     const decision = await evaluateDecision(action, policy, usage, payment);
 
@@ -212,15 +175,15 @@ export async function POST(request: NextRequest) {
       ),
       ...(decision.reasonCode ? { reasonCode: decision.reasonCode } : {}),
       ...((finalDecision === "APPROVE" || finalDecision === "WARN") &&
-      body.paymentQuoteInput
+      (body.paymentQuote || body.paymentQuoteInput)
         ? {
             paymentQuote: (() => {
               const quote = buildPaymentQuoteFromDecision({
-                destination: body.paymentQuoteInput!.destination,
+                destination: (body.paymentQuote || body.paymentQuoteInput)!.destination,
                 amountXLM: action.amountXLM,
-                memo: body.paymentQuoteInput!.memo,
+                memo: (body.paymentQuote || body.paymentQuoteInput)!.memo,
                 actionId: action.id,
-                network: body.paymentQuoteInput!.network,
+                network: (body.paymentQuote || body.paymentQuoteInput)!.network,
               });
               const amountStroops = decisionAmountStroops(action.amountXLM);
               return amountStroops ? { ...quote, amountStroops } : quote;

@@ -181,6 +181,10 @@ Before committing a policy change, operators can dry-run the unsaved draft from 
 
 Simulation is strictly read-only: it never saves the policy and never consumes usage. Saving still happens only through `POST /api/policy`. See `src/lib/decision/simulate.ts` and `POST /api/policy/simulate`.
 
+Rollback conflicts across two candidate revisions can be compared read-only from the Policy editor (A/B selection) or `POST /api/policy/rollback/compare`; see [docs/POLICY_ROLLBACK_CONFLICTS.md](docs/POLICY_ROLLBACK_CONFLICTS.md). Validation failures surface as a keyboard-accessible error summary that opens the affected editor section and focuses its control; see [docs/POLICY_VALIDATION_NAVIGATION.md](docs/POLICY_VALIDATION_NAVIGATION.md).
+
+### 6.1b Batch Preflight (Console)
+
 ### 6.1b In-Memory Agent Plan Comparison
 
 The AI planner keeps the latest two revisions in the decision console only; revisions are not persisted. The comparison aligns steps by their stable `id` (repeated ids pair by occurrence order), then reports additions, removals, relative order changes, and changed filter outcomes. It returns positions and outcomes only—not step contents, prompts, or prompt context. The console clears this comparison when the active wallet/user identity changes or authentication starts a session recheck.
@@ -669,6 +673,7 @@ JSON `POST` routes that accept request bodies enforce a shared size limit before
 - `GET /api/policy/history` (`operator`)
 - `POST /api/policy/rollback` (`operator`)
 - `POST /api/policy/rollback/preview` (`operator`) — read-only rollback impact preview
+- `POST /api/policy/rollback/compare` (`operator`) — read-only comparison of rollback conflicts across two candidate revisions ([details](docs/POLICY_ROLLBACK_CONFLICTS.md))
 
 #### Selective policy import example
 

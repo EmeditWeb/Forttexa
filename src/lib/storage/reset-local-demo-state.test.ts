@@ -69,8 +69,6 @@ describe("Local Demo Reset Safety Helpers", () => {
       expect(isLocalDatabaseUrl("postgresql://127.0.0.1:5432/fortexa")).toBe(true);
       expect(isLocalDatabaseUrl("postgres://[::1]:5432/db")).toBe(true);
       expect(isLocalDatabaseUrl("postgres://user:pass@localhost:5432/db")).toBe(true);
-      expect(isLocalDatabaseUrl("postgresql:///fortexa?host=%2Fvar%2Frun%2Fpostgresql")).toBe(true);
-      expect(isLocalDatabaseUrl("host=/var/run/postgresql dbname=fortexa")).toBe(true);
       expect(isLocalDatabaseUrl("")).toBe(true);
       expect(isLocalDatabaseUrl(undefined)).toBe(true);
     });

@@ -42,22 +42,17 @@ vi.mock("@stellar/stellar-sdk", async () => {
 });
 
 // Keep this fixture focused on the API handoff; the analyzer has separate tests.
-vi.mock("@/lib/decision/engine", async (importOriginal) => {
-  const actual =
-    await importOriginal<typeof import("@/lib/decision/engine")>();
-  return {
-    ...actual,
-    evaluateDecision: vi.fn(async (action: { amountXLM: number }) => ({
-      decision: action.amountXLM === 95 ? "WARN" : "APPROVE",
-      explanation: "Fixture decision",
-      triggeredPolicies: [],
-      riskScore: 0,
-      riskFindings: [],
-      requiresManualApproval: false,
-      analyzerStatus: { isDegraded: false },
-    })),
-  };
-});
+vi.mock("@/lib/decision/engine", () => ({
+  evaluateDecision: vi.fn(async (action: { amountXLM: number }) => ({
+    decision: action.amountXLM === 95 ? "WARN" : "APPROVE",
+    explanation: "Fixture decision",
+    triggeredPolicies: [],
+    riskScore: 0,
+    riskFindings: [],
+    requiresManualApproval: false,
+    analyzerStatus: { isDegraded: false },
+  })),
+}));
 
 import { Account, Keypair, Networks, TransactionBuilder } from "@stellar/stellar-sdk";
 import { NextRequest } from "next/server";
@@ -76,7 +71,8 @@ const OPERATOR_USER_ID = "e2e-operator-id";
 function operatorCookie() {
   const token = createSessionToken({
     email: "e2e-operator@fortexa.local",
-    role: "signer",
+    role: "operator",
+    roles: ["operator", "signer"],
     userId: OPERATOR_USER_ID,
     publicKey: sourceKeypair.publicKey(),
     expiresInSeconds: 300,
@@ -192,14 +188,6 @@ async function runOperatorFlow(
     decisionId: string;
     quoteExpiresAt: string;
     buildAuthorization: string;
-    decisionReceipt: {
-      destination: string;
-      amountXLM: string;
-      asset: "native";
-      memo: string;
-      network: "testnet";
-      receiptHash?: string;
-    };
   };
 
   const unsignedTx = TransactionBuilder.fromXDR(buildPayload.xdr, buildPayload.networkPassphrase);
@@ -210,7 +198,6 @@ async function runOperatorFlow(
   const submitRes = await submitSignedPost(
     jsonRequest("http://localhost/api/stellar/submit-signed", {
       signedXdr,
-      decisionReceipt: buildPayload.decisionReceipt,
       decisionId: options.decisionId ?? replacementDecisionId ?? buildPayload.decisionId,
       quoteExpiresAt: buildPayload.quoteExpiresAt,
       buildAuthorization: buildPayload.buildAuthorization,

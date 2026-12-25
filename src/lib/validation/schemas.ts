@@ -3,6 +3,7 @@ import { z } from "zod";
 import { withMemoByteLimit } from "@/lib/stellar/memo";
 import { parseXlmNumberToStroops } from "@/lib/stellar/stroops";
 import {
+  isValidPaymentAmountNumber,
   isValidPaymentAmountString,
   PAYMENT_AMOUNT_ERROR,
 } from "@/lib/stellar/verify-payment-quote";
@@ -56,9 +57,7 @@ const agentActionShape = {
   kind: actionKindSchema,
   target: z.string().min(3).max(400),
   domain: z.string().min(3).max(255),
-  amountXLM: z.number().positive().max(100000).refine(withinAssetDecimals, {
-    message: ASSET_DECIMAL_ERROR,
-  }),
+  amountXLM: z.number().positive().max(100000),
   tool: z.string().min(1).max(120).optional(),
   outputPreview: z.string().min(1).max(2000).optional(),
   metadata: z.record(z.string(), metadataValueSchema).optional(),
@@ -211,6 +210,11 @@ export const policyRollbackPreviewSchema = z.object({
   targetVersion: z.number().int().positive(),
   includeAudit: z.boolean().optional(),
   auditSampleSize: z.number().int().min(1).max(10).optional(),
+});
+
+export const policyRollbackCompareSchema = z.object({
+  baseVersion: z.number().int().positive(),
+  candidateVersion: z.number().int().positive(),
 });
 
 export const policySimulateRequestSchema = z.object({

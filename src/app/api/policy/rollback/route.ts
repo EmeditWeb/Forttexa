@@ -68,8 +68,8 @@ export async function POST(request: NextRequest) {
     }
 
     const targetEntry = await getPolicyVersionByNumber(parsed.data.targetVersion);
+    // Same shared conflict check as the rollback preview: redacted ids only.
     const conflicts = await collectRollbackConflicts(targetEntry.policy);
-
     const conflictingIds = conflicts.map((conflict) => conflict.paymentId);
 
     if (conflicts.length > 0) {
@@ -85,6 +85,7 @@ export async function POST(request: NextRequest) {
         status: 409, // Using 409 Conflict as the rollback would conflict with in-flight payments
         body: {
           error: "Rollback rejected: would change decisions for in-flight payments.",
+          conflicts,
           conflictingPaymentIds: conflictingIds,
         },
       });

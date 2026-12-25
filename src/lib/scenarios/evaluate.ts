@@ -1,6 +1,7 @@
 import { evaluateDecision } from "@/lib/decision/engine";
 import { defaultPolicyConfig } from "@/lib/policy/engine";
 import { defaultDailyUsage, demoScenarios } from "@/lib/scenarios/seed";
+import { parseScenarioTemplate, type ScenarioTemplate } from "@/lib/scenarios/template";
 import type {
   DecisionResult,
   DecisionType,
@@ -69,6 +70,51 @@ export const scenarioEvaluationPolicy: PolicyConfig = {
 
 /** Usage snapshot used for catalog evaluation (matches the seeded demo state). */
 export const scenarioEvaluationUsage = defaultDailyUsage;
+
+export interface ScenarioTemplateEvaluation {
+  template: ScenarioTemplate;
+  expected: DecisionType;
+  actual: DecisionType;
+  matches: boolean;
+  result: DecisionResult;
+}
+
+export type ScenarioTemplateRunResult =
+  | { ok: true; evaluation: ScenarioTemplateEvaluation }
+  | { ok: false; error: string };
+
+/**
+ * Run a sanitized scenario template through the local decision engine.
+ * This is a pure local simulation: it never builds, signs or submits a
+ * payment, and never calls a payment API.
+ */
+export async function evaluateScenarioTemplate(
+  template: ScenarioTemplate,
+): Promise<ScenarioTemplateEvaluation> {
+  const result = await evaluateDecision(
+    template.action,
+    scenarioEvaluationPolicy,
+    scenarioEvaluationUsage,
+  );
+
+  return {
+    template,
+    expected: template.expectedDecision,
+    actual: result.decision,
+    matches: result.decision === template.expectedDecision,
+    result,
+  };
+}
+
+/** Parse untrusted template JSON and report whether it reproduced the outcome. */
+export async function runScenarioTemplate(raw: unknown): Promise<ScenarioTemplateRunResult> {
+  const parsed = parseScenarioTemplate(raw);
+  if (!parsed.ok) {
+    return parsed;
+  }
+
+  return { ok: true, evaluation: await evaluateScenarioTemplate(parsed.template) };
+}
 
 /**
  * Evaluate a single seeded scenario through the decision engine using the

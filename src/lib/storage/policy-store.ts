@@ -67,6 +67,21 @@ type PolicyHistoryFile = {
   entries: PolicyHistoryEntry[];
 };
 
+/**
+ * Raised when a requested policy history revision does not exist.
+ * Callers can distinguish an inaccessible/missing revision from a revision
+ * whose evaluation simply produced no results.
+ */
+export class PolicyVersionNotFoundError extends Error {
+  public readonly version: number;
+
+  constructor(version: number) {
+    super(`Policy version v${version} not found in history.`);
+    this.name = "PolicyVersionNotFoundError";
+    this.version = version;
+  }
+}
+
 async function ensureStore() {
   await fs.mkdir(getFortexaStoreDir(), { recursive: true });
   try {
@@ -481,65 +496,67 @@ export async function getPolicyHistory(limit = 20) {
   });
 }
 
+/**
+ * Read one historical policy revision by number. Read-only: never activates
+ * or rewrites the revision. Throws PolicyVersionNotFoundError when the
+ * revision is not present in this store.
+ */
 export async function getPolicyVersionByNumber(version: number) {
-  return measureStorageOperation("policy", "read", async () => {
-    const initialized = await ensureDbPolicyState();
-    if (initialized.available) {
-      const db = await runWithDatabase("getPolicyVersionByNumber", async (pool) => {
-        const result = await pool.query<{
-          version: number;
-          updated_at: string;
-          updated_by: string | null;
-          policy: PolicyConfig;
-        }>(
-          `
-            SELECT version, updated_at, updated_by, policy
-            FROM fortexa_policy_history
-            WHERE version = $1
-            LIMIT 1
-          `,
-          [version],
-        );
-        const row = result.rows[0];
-        return row
-          ? {
-              version: row.version,
-              updatedAt: new Date(row.updated_at).toISOString(),
-              updatedBy: row.updated_by ?? undefined,
-              policy: normalizePolicy(row.policy),
-            }
-          : null;
-      });
+  const initialized = await ensureDbPolicyState();
+  if (initialized.available) {
+    const db = await runWithDatabase("getPolicyVersionByNumber", async (pool) => {
+      const result = await pool.query<{
+        version: number;
+        updated_at: string;
+        updated_by: string | null;
+        policy: PolicyConfig;
+      }>(
+        `
+          SELECT version, updated_at, updated_by, policy
+          FROM fortexa_policy_history
+          WHERE version = $1
+          LIMIT 1
+        `,
+        [version]
+      );
 
-      if (db.available) {
-        if (!db.value) {
-          throw new Error(`Policy version v${version} not found in history.`);
-        }
-        return db.value;
+      const row = result.rows[0];
+      if (!row) {
+        return null;
       }
-    }
 
-    const history = await readHistoryStore();
-    const entry = (history.entries ?? []).find((candidate) => candidate.version === version);
-    if (!entry) {
-      throw new Error(`Policy version v${version} not found in history.`);
+      return {
+        version: row.version,
+        updatedAt: new Date(row.updated_at).toISOString(),
+        updatedBy: row.updated_by ?? undefined,
+        policy: normalizePolicy(row.policy),
+      };
+    });
+
+    if (db.available) {
+      if (!db.value) {
+        throw new PolicyVersionNotFoundError(version);
+      }
+      return db.value;
     }
-    return {
-      version: entry.version,
-      updatedAt: entry.updatedAt,
-      updatedBy: entry.updatedBy,
-      policy: normalizePolicy(entry.policy),
-    };
-  });
+  }
+
+  const history = await readHistoryStore();
+  const entry = [...(history.entries ?? [])].find((item) => item.version === version);
+
+  if (!entry) {
+    throw new PolicyVersionNotFoundError(version);
+  }
+
+  return {
+    version: entry.version,
+    updatedAt: entry.updatedAt,
+    updatedBy: entry.updatedBy,
+    policy: normalizePolicy(entry.policy),
+  };
 }
 
 export async function rollbackPolicyVersion(version: number, updatedBy?: string) {
-  const history = await getPolicyHistory(100);
-  const target = history.find((entry) => entry.version === version);
-
-  if (!target) {
-    throw new Error(`Policy version v${version} not found in history.`);
-  }
-
+  const target = await getPolicyVersionByNumber(version);
   return updatePolicyConfig(target.policy, updatedBy ?? "rollback");
 }

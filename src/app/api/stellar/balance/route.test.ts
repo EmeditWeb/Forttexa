@@ -34,4 +34,18 @@ describe("wallet network display", () => {
     expect(response.status).toBe(200);
     expect((await response.json()).network).toBe("public");
   });
+
+  it("returns the exact balance in stroops and an observation time", async () => {
+    process.env.STELLAR_HORIZON_URL = "https://horizon-testnet.stellar.org";
+    process.env.STELLAR_NETWORK_PASSPHRASE = Networks.TESTNET;
+
+    const response = await GET(new NextRequest("http://localhost/api/stellar/balance"));
+    const body = await response.json();
+
+    expect(body.balance).toBe("5.0");
+    expect(body.balanceStroops).toBe("50000000");
+    expect(Number.isFinite(Date.parse(body.observedAt))).toBe(true);
+    expect(body.network).toBe("testnet");
+    expect(body.publicKey).toBe("GFIXTURE");
+  });
 });
