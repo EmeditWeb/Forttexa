@@ -212,6 +212,11 @@ export const policyRollbackPreviewSchema = z.object({
   auditSampleSize: z.number().int().min(1).max(10).optional(),
 });
 
+export const policyRollbackCompareSchema = z.object({
+  baseVersion: z.number().int().positive(),
+  candidateVersion: z.number().int().positive(),
+});
+
 export const policySimulateRequestSchema = z.object({
   policy: policyConfigSchema,
   includeAudit: z.boolean().optional(),

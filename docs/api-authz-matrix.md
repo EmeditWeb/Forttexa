@@ -64,6 +64,8 @@ Session tokens are signed HMAC-SHA256 cookies (`fortexa_session`) carrying a gen
 | POST | `/api/policy/simulate` | operator only | 401 | 403 | No | Simulates a policy change against historical audit data |
 | GET | `/api/policy/history` | operator only | 401 | 403 | No | Returns policy version history |
 | POST | `/api/policy/rollback` | operator only | 401 | 403 | Yes | Rolls back policy to a prior version |
+| POST | `/api/policy/rollback/preview` | operator only | 401 | 403 | No | Read-only rollback impact preview |
+| POST | `/api/policy/rollback/compare` | operator only | 401 | 403 | No | Read-only comparison of rollback conflicts across two candidate revisions |
 
 ### Stellar Routes
 

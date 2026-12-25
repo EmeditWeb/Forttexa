@@ -99,6 +99,7 @@ vi.mock("react", async () => {
       return refs[currentIndex];
     },
     useCallback: (fn: unknown) => fn,
+    useMemo: (fn: () => unknown) => fn(),
   };
 });
 
@@ -127,6 +128,7 @@ type FetchInit = { method?: string; body?: string };
 function setupFetch(options: {
   validate?: MockResponse;
   policyPost?: MockResponse;
+  compare?: MockResponse;
   history?: unknown[];
   policyPosts?: MockResponse[];
   policyGets?: MockResponse[];
@@ -150,6 +152,15 @@ function setupFetch(options: {
         options.policyPosts?.[policyPostIndex++] ??
         options.policyPost ??
         { ok: false, status: 400, body: {} };
+      return {
+        ok: response.ok,
+        status: response.status,
+        json: async () => response.body,
+      };
+    }
+
+    if (url === "/api/policy/rollback/compare" && method === "POST") {
+      const response = options.compare ?? { ok: false, status: 400, body: {} };
       return {
         ok: response.ok,
         status: response.status,
@@ -208,9 +219,29 @@ function findByTestId(node: unknown, testId: string): Tree | undefined {
     return undefined;
   }
   if (node && typeof node === "object" && "props" in (node as Tree)) {
-    const tree = node as Tree;
+    const tree = node as Tree & { type?: unknown };
     if (tree.props?.["data-testid"] === testId) return tree;
+    if (typeof tree.type === "function") {
+      const hit = findByTestId((tree.type as (props: unknown) => unknown)(tree.props), testId);
+      if (hit) return hit;
+    }
     return findByTestId(tree.props?.children, testId);
+  }
+  return undefined;
+}
+
+function findByAriaLabel(node: unknown, label: string): Tree | undefined {
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const hit = findByAriaLabel(child, label);
+      if (hit) return hit;
+    }
+    return undefined;
+  }
+  if (node && typeof node === "object" && "props" in (node as Tree)) {
+    const tree = node as Tree;
+    if (tree.props?.["aria-label"] === label) return tree;
+    return findByAriaLabel(tree.props?.children, label);
   }
   return undefined;
 }
@@ -251,7 +282,11 @@ function treeText(node: unknown): string {
   if (typeof node === "string" || typeof node === "number") return String(node);
   if (Array.isArray(node)) return node.map(treeText).join("");
   if (node && typeof node === "object" && "props" in (node as Tree)) {
-    return treeText((node as Tree).props?.children);
+    const tree = node as Tree & { type?: unknown };
+    if (typeof tree.type === "function") {
+      return treeText((tree.type as (props: unknown) => unknown)(tree.props));
+    }
+    return treeText(tree.props?.children);
   }
   return "";
 }
@@ -268,9 +303,11 @@ function policyPostCalls(): Array<{ url: string; init: FetchInit }> {
 // State slot indices for PolicyEditor's useState sequence (documented order).
 const STATUS_INDEX = 8;
 const VALIDATION_GATE_INDEX = 21;
+const OPEN_SECTIONS_INDEX = 26;
 
 const getStatus = () => states[STATUS_INDEX] as string;
 const getGate = () => states[VALIDATION_GATE_INDEX] as PolicyValidationGate;
+const getOpenSections = () => states[OPEN_SECTIONS_INDEX] as Record<string, boolean>;
 const getPolicy = () => states[0] as PolicyConfig | null;
 
 const HISTORICAL_POLICY: PolicyConfig = {
@@ -333,10 +370,10 @@ function setupSelectiveFetch(options: {
 }
 
 // Additional state slots appended after the existing PolicyEditor hooks.
-const RESTORE_VERSION_INDEX = 34;
-const RESTORE_SELECTED_INDEX = 35;
-const RESTORE_PREVIEW_INDEX = 36;
-const RESTORE_STATUS_INDEX = 37;
+const RESTORE_VERSION_INDEX = 39;
+const RESTORE_SELECTED_INDEX = 40;
+const RESTORE_PREVIEW_INDEX = 41;
+const RESTORE_STATUS_INDEX = 42;
 
 function changeInput(tree: Tree | undefined, value: string) {
   expect(tree).toBeDefined();
@@ -762,9 +799,9 @@ describe("PolicyEditor activation gate", () => {
 });
 
 // State slot indices added by the read-only rule history panel.
-const RULE_QUERY_INDEX = 24;
-const INSPECTED_RULE_INDEX = 25;
-const INSPECTED_VERSION_INDEX = 26;
+const RULE_QUERY_INDEX = 29;
+const INSPECTED_RULE_INDEX = 30;
+const INSPECTED_VERSION_INDEX = 31;
 
 const TRACE_HISTORY = [
   {
@@ -778,6 +815,308 @@ const TRACE_HISTORY = [
     policy: { ...POLICY, allowedDomains: [], blockedDomains: ["malicious.com", "api.example.com"] },
   },
 ];
+
+describe("PolicyEditor validation error navigation", () => {
+  beforeEach(() => {
+    hookIndex = 0;
+    states.length = 0;
+    setters.length = 0;
+    mockEffectCb = null;
+    fetchMock.mockReset();
+  });
+
+  async function validateWithFieldErrors() {
+    setupFetch({
+      validate: {
+        ok: false,
+        status: 400,
+        body: {
+          valid: false,
+          errors: [
+            "perTxCapXLM: Too small: expected number to be >0",
+            "memoRequiredDestinations.4: Too small: expected string to have >=3 characters",
+            "legacyField: Unrecognized key: legacyField",
+          ],
+          fieldErrors: {
+            perTxCapXLM: ["Too small: expected number to be >0"],
+            "memoRequiredDestinations.4": ["Too small: expected string to have >=3 characters"],
+            legacyField: ["Unrecognized key: legacyField"],
+          },
+        },
+      },
+    });
+
+    renderEditor();
+    mockEffectCb!();
+    await flush();
+    click(findByTestId(renderEditor(), "validate-draft-button"));
+    await flush();
+  }
+
+  it("renders a keyboard-accessible error summary, opens the section and focuses the control", async () => {
+    await validateWithFieldErrors();
+
+    let tree = renderEditor();
+    const alert = findByTestId(tree, "policy-validation-status");
+    expect(treeText(alert)).toContain("perTxCapXLM: Too small: expected number to be >0");
+    expect(treeText(alert)).toContain("memoRequiredDestinations.4: Too small: expected string to have >=3 characters");
+    expect(treeText(alert)).toContain("legacyField: Unrecognized key: legacyField");
+
+    const first = findByTestId(tree, "validation-error-0");
+    const second = findByTestId(tree, "validation-error-1");
+    const third = findByTestId(tree, "validation-error-2");
+    expect(first?.props?.type).toBe("button");
+    expect(first?.props?.["data-error-path"]).toBe("perTxCapXLM");
+    expect(second?.props?.["data-error-path"]).toBe("memoRequiredDestinations.4");
+    expect(third?.props?.["data-error-path"]).toBe("legacyField");
+
+    const focused: string[] = [];
+    const globalScope = globalThis as { document?: unknown };
+    const previousDocument = globalScope.document;
+    globalScope.document = {
+      getElementById: (id: string) => ({ focus: () => focused.push(id) }),
+      querySelector: (selector: string) => {
+        const match = /data-validation-error-index="(\d+)"/.exec(selector);
+        return { focus: () => focused.push(`item-${match?.[1]}`) };
+      },
+    };
+
+    try {
+      states[OPEN_SECTIONS_INDEX] = { allowedDomains: false, memoDestinations: false };
+
+      click(first);
+      expect(focused).toContain("policy-field-perTxCapXLM");
+      expect(getOpenSections().limits).toBe(true);
+
+      // Removed repeated row: falls back to the list section.
+      click(second);
+      expect(focused).toContain("policy-section-memoDestinations");
+      expect(getOpenSections().memoDestinations).toBe(true);
+
+      // Unknown path: no control to focus, no crash.
+      const beforeUnknown = focused.length;
+      click(third);
+      expect(focused.length).toBe(beforeUnknown);
+
+      // Keyboard navigation: ArrowDown moves focus to the next summary item.
+      const preventDefault = vi.fn();
+      const onKeyDown = first!.props!.onKeyDown as (event: {
+        key: string;
+        preventDefault: () => void;
+      }) => void;
+      onKeyDown({ key: "ArrowDown", preventDefault });
+      expect(preventDefault).toHaveBeenCalled();
+      expect(focused).toContain("item-1");
+
+      const notNavigation = vi.fn();
+      onKeyDown({ key: "Enter", preventDefault: notNavigation });
+      expect(notNavigation).not.toHaveBeenCalled();
+    } finally {
+      if (previousDocument === undefined) {
+        delete globalScope.document;
+      } else {
+        globalScope.document = previousDocument;
+      }
+    }
+  });
+
+  it("hides the summary once the draft changes after validation", async () => {
+    await validateWithFieldErrors();
+
+    expect(getGate().status).toBe("invalid");
+    expect(findByTestId(renderEditor(), "policy-validation-summary")).toBeDefined();
+
+    // Edit the draft: the failed gate no longer applies to this exact document.
+    states[1] = "edited.example.com";
+    const tree = renderEditor();
+    expect(findByTestId(tree, "policy-validation-status")).toBeUndefined();
+    expect(findByTestId(tree, "policy-validation-summary")).toBeUndefined();
+    expect(findByTestId(tree, "activate-policy-button")?.props?.disabled).toBe(true);
+  });
+
+  it("discards an out-of-order validation response", async () => {
+    type MockResponseLike = { ok: boolean; status: number; json: () => Promise<unknown> };
+    const pending: Array<(response: MockResponseLike) => void> = [];
+
+    fetchMock.mockImplementation((url: string, init?: FetchInit) => {
+      const method = init?.method ?? "GET";
+      if (url === "/api/policy/validate" && method === "POST") {
+        return new Promise<MockResponseLike>((resolve) => {
+          pending.push(resolve);
+        });
+      }
+      if (url === "/api/policy") {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({ policy: POLICY, updatedAt: "2026-09-30T00:00:00.000Z", version: 1 }),
+        });
+      }
+      if (url.startsWith("/api/policy/history")) {
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({ entries: [] }) });
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    renderEditor();
+    mockEffectCb!();
+    await flush();
+
+    click(findByTestId(renderEditor(), "validate-draft-button"));
+    pending[0]!;
+    click(findByTestId(renderEditor(), "validate-draft-button"));
+    expect(pending).toHaveLength(2);
+
+    // The newer validation resolves first and unlocks activation.
+    pending[1]({ ok: true, status: 200, json: async () => ({ valid: true, data: POLICY }) });
+    await flush();
+    expect(getGate().status).toBe("valid");
+
+    // The older failure resolves last and must not overwrite the newer result.
+    pending[0]({
+      ok: false,
+      status: 400,
+      json: async () => ({
+        valid: false,
+        errors: ["perTxCapXLM: stale error"],
+        fieldErrors: { perTxCapXLM: ["stale error"] },
+      }),
+    });
+    await flush();
+
+    expect(getGate().status).toBe("valid");
+    expect(getGate().errors).toEqual([]);
+    expect(findByTestId(renderEditor(), "activate-policy-button")?.props?.disabled).toBe(false);
+    expect(treeText(renderEditor())).not.toContain("stale error");
+  });
+});
+
+describe("PolicyEditor rollback conflict comparison view", () => {
+  const HISTORY = [
+    {
+      version: 2,
+      updatedAt: "2026-09-29T00:00:00.000Z",
+      updatedBy: "operator",
+      policy: { ...POLICY, perTxCapXLM: 160 },
+    },
+    {
+      version: 1,
+      updatedAt: "2026-09-28T00:00:00.000Z",
+      updatedBy: "operator",
+      policy: POLICY,
+    },
+  ];
+
+  const OK_COMPARISON = {
+    status: "ok",
+    baseVersion: 1,
+    candidateVersion: 2,
+    conflicts: [
+      {
+        paymentId: "pay-1",
+        classification: "changed",
+        base: {
+          paymentId: "pay-1",
+          reasonCode: "ROLLBACK_WOULD_REQUIRE_APPROVAL",
+          ruleIds: ["PER_TX_CAP_EXCEEDED"],
+        },
+        candidate: {
+          paymentId: "pay-1",
+          reasonCode: "ROLLBACK_WOULD_BLOCK",
+          ruleIds: ["BLOCKED_TOOL"],
+        },
+      },
+    ],
+    counts: { new: 0, resolved: 0, changed: 1 },
+    reasonCounts: {
+      new: { ROLLBACK_WOULD_BLOCK: 0, ROLLBACK_WOULD_REQUIRE_APPROVAL: 0 },
+      resolved: { ROLLBACK_WOULD_BLOCK: 0, ROLLBACK_WOULD_REQUIRE_APPROVAL: 0 },
+      changed: { ROLLBACK_WOULD_BLOCK: 1, ROLLBACK_WOULD_REQUIRE_APPROVAL: 0 },
+    },
+  };
+
+  beforeEach(() => {
+    hookIndex = 0;
+    states.length = 0;
+    setters.length = 0;
+    mockEffectCb = null;
+    fetchMock.mockReset();
+  });
+
+  async function selectVersionsAndCompare(compare: MockResponse) {
+    setupFetch({ history: HISTORY, compare });
+    renderEditor();
+    mockEffectCb!();
+    await flush();
+
+    click(findByAriaLabel(renderEditor(), "Select version 1 as diff baseline (A)"));
+    click(findByAriaLabel(renderEditor(), "Select version 2 as diff comparison (B)"));
+    const compareButton = findByTestId(renderEditor(), "compare-conflicts-button");
+    expect(compareButton).toBeDefined();
+    click(compareButton);
+    await flush();
+    return renderEditor();
+  }
+
+  it("shows per-reason counts for the read-only comparison without activating a revision", async () => {
+    const tree = await selectVersionsAndCompare({
+      ok: true,
+      status: 200,
+      body: OK_COMPARISON,
+    });
+
+    const text = treeText(tree);
+    expect(text).toContain("Rollback conflict comparison");
+    expect(text).toContain("0 new, 0 resolved, 1 changed");
+    expect(treeText(findByTestId(tree, "conflict-count-changed"))).toContain("changed");
+    expect(treeText(findByTestId(tree, "rollback-conflict-comparison"))).toContain("pay-1");
+    expect(treeText(findByTestId(tree, "rollback-conflict-comparison"))).toContain(
+      "Read-only comparison. Neither revision was activated.",
+    );
+    expect(policyPostCalls()).toHaveLength(0);
+
+    const compareCall = fetchMock.mock.calls.find(
+      ([url]) => url === "/api/policy/rollback/compare",
+    );
+    expect(JSON.parse((compareCall?.[1] as FetchInit).body as string)).toEqual({
+      baseVersion: 1,
+      candidateVersion: 2,
+    });
+  });
+
+  it("distinguishes a missing revision from an empty comparison", async () => {
+    const missingTree = await selectVersionsAndCompare({
+      ok: false,
+      status: 404,
+      body: { status: "missing-revisions", missingVersions: [7] },
+    });
+    expect(treeText(missingTree)).toContain("Missing revision(s)");
+    expect(treeText(findByTestId(missingTree, "rollback-conflict-comparison"))).toContain("7");
+
+    // Fresh state: an empty comparison is a successful result, not a missing revision.
+    hookIndex = 0;
+    states.length = 0;
+    setters.length = 0;
+    mockEffectCb = null;
+    fetchMock.mockReset();
+
+    const emptyTree = await selectVersionsAndCompare({
+      ok: true,
+      status: 200,
+      body: {
+        status: "ok",
+        baseVersion: 1,
+        candidateVersion: 2,
+        conflicts: [],
+        counts: { new: 0, resolved: 0, changed: 0 },
+        reasonCounts: OK_COMPARISON.reasonCounts,
+      },
+    });
+    const emptyText = treeText(findByTestId(emptyTree, "rollback-conflict-comparison"));
+    expect(emptyText).toContain("No rollback conflicts differ between v1 and v2");
+    expect(emptyText).not.toContain("missing revision");
+  });
+});
 
 describe("PolicyEditor rule history trace panel", () => {
   beforeEach(() => {

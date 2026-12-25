@@ -181,6 +181,8 @@ Before committing a policy change, operators can dry-run the unsaved draft from 
 
 Simulation is strictly read-only: it never saves the policy and never consumes usage. Saving still happens only through `POST /api/policy`. See `src/lib/decision/simulate.ts` and `POST /api/policy/simulate`.
 
+Rollback conflicts across two candidate revisions can be compared read-only from the Policy editor (A/B selection) or `POST /api/policy/rollback/compare`; see [docs/POLICY_ROLLBACK_CONFLICTS.md](docs/POLICY_ROLLBACK_CONFLICTS.md). Validation failures surface as a keyboard-accessible error summary that opens the affected editor section and focuses its control; see [docs/POLICY_VALIDATION_NAVIGATION.md](docs/POLICY_VALIDATION_NAVIGATION.md).
+
 ### 6.1b Batch Preflight (Console)
 
 The Console's **Batch preflight** card lets an operator paste or load a local JSON file of independently evaluated actions and see each decision *without executing anything*. It is also available as `POST /api/decision/preflight` (operator role, rate limited).
@@ -636,6 +638,7 @@ JSON `POST` routes that accept request bodies enforce a shared size limit before
 - `GET /api/policy/history` (`operator`)
 - `POST /api/policy/rollback` (`operator`)
 - `POST /api/policy/rollback/preview` (`operator`) — read-only rollback impact preview
+- `POST /api/policy/rollback/compare` (`operator`) — read-only comparison of rollback conflicts across two candidate revisions ([details](docs/POLICY_ROLLBACK_CONFLICTS.md))
 
 When a policy save returns a version conflict, the policy editor can compare the
 loaded baseline, local draft, and latest server policy. Non-overlapping field
