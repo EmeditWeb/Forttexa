@@ -9,7 +9,7 @@ export const USER_COOKIE_KEY = "fortexa_user_id";
 /** Loads the user id already bound to this wallet, or allocates a new one. */
 export async function userIdForWallet(publicKey: string): Promise<string> {
   const existing = await findUserWalletByPublicKey(publicKey);
-  if (existing && !(await isUserWalletRevoked(existing.userId))) {
+  if (existing && !("expired" in existing) && !(await isUserWalletRevoked(existing.userId))) {
     return existing.userId;
   }
 

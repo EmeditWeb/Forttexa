@@ -243,7 +243,9 @@ export async function upsertUserWallet(
     const store = await readStore();
     const now = new Date().toISOString();
     const current = store.wallets[userId] as UserWallet | undefined;
-    const currentIsActive = Boolean(current) && (!current.expiresAt || new Date(current.expiresAt).getTime() >= Date.now());
+    const currentIsActive =
+      current !== undefined &&
+      (!current.expiresAt || new Date(current.expiresAt).getTime() >= Date.now());
     const owner = Object.values(store.wallets).find((wallet) => {
       if (!wallet || typeof wallet !== "object" || !("publicKey" in wallet)) return false;
       const candidate = wallet as UserWallet;
@@ -254,7 +256,7 @@ export async function upsertUserWallet(
       throw new WalletAlreadyBoundError();
     }
 
-    const createdAt = currentIsActive ? current.createdAt : now;
+    const createdAt = currentIsActive ? current?.createdAt ?? now : now;
     const expiresAt = payload.expiresAt ?? new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
     const next: UserWallet = {
       userId,
@@ -270,6 +272,43 @@ export async function upsertUserWallet(
     await writeStore(store);
     return next;
   });
+}
+
+export async function findUserWalletByPublicKey(publicKey: string): Promise<UserWallet | { expired: true } | null> {
+  const normalizedPublicKey = publicKey.trim().toUpperCase();
+  const db = await runWithDatabase("findUserWalletByPublicKey", async (pool) => {
+    const result = await pool.query<{ user_id: string }>(
+      `
+        SELECT user_id
+        FROM fortexa_wallets
+        WHERE public_key = $1
+        ORDER BY updated_at DESC
+        LIMIT 1
+      `,
+      [normalizedPublicKey],
+    );
+    return result.rows[0]?.user_id ?? null;
+  });
+
+  if (db.available) {
+    return db.value ? getUserWallet(db.value) : null;
+  }
+
+  const store = await readStore();
+  const wallet = Object.values(store.wallets).find(
+    (candidate) =>
+      candidate &&
+      typeof candidate === "object" &&
+      "publicKey" in candidate &&
+      typeof candidate.publicKey === "string" &&
+      candidate.publicKey.trim().toUpperCase() === normalizedPublicKey,
+  ) as UserWallet | undefined;
+  return wallet ? getUserWallet(wallet.userId) : null;
+}
+
+export async function isUserWalletRevoked(userId: string): Promise<boolean> {
+  const wallet = await getUserWallet(userId);
+  return !wallet || "expired" in wallet;
 }
 
 export async function revokeUserWallet(userId: string): Promise<void> {

@@ -100,6 +100,7 @@ export interface DecisionResult {
   riskScore: number;
   riskFindings: SecurityFinding[];
   requiresManualApproval: boolean;
+  primaryRuleId?: string | null;
   /** Analyzer health metadata - tracks timeouts and degradation. */
   analyzerStatus?: AnalyzerStatus;
   /** Reason code of the security check (analyzer or blocklist) that denied the action. */
@@ -124,6 +125,8 @@ export interface PaymentQuote {
   amountXLM: string;
   /** Exact payment amount in stroops, derived from amountXLM. */
   amountStroops?: string;
+  /** Absolute expiry set when the decision quote was created. */
+  expiresAt?: string;
   asset: StellarAssetId;
   memo: string;
   network: StellarNetworkId;

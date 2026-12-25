@@ -1,5 +1,12 @@
 import { createHash } from "node:crypto";
+import {
+  FeeBumpTransaction,
+  Memo,
+  TransactionBuilder,
+  type Transaction,
+} from "@stellar/stellar-sdk";
 
+import { getStellarNetworkPassphrase } from "@/lib/stellar/network-config";
 import { validateRequestTimestamp } from "@/lib/stellar/request-timestamp-skew";
 import {
   parseXlmNumberToStroops,
@@ -19,7 +26,8 @@ export type PaymentQuoteField =
   | "amountXLM"
   | "asset"
   | "memo"
-  | "network";
+  | "network"
+  | "requestTimestampMs";
 
 export type PaymentBuildParams = {
   destination: string;
@@ -27,6 +35,7 @@ export type PaymentBuildParams = {
   asset: StellarAssetId;
   memo?: string;
   network: StellarNetworkId;
+  requestTimestampMs?: number;
 };
 
 export type VerifyPaymentQuoteResult =
@@ -94,11 +103,15 @@ export function isValidPaymentAmountString(amount: string): boolean {
 const DEFAULT_QUOTE_TTL_SECONDS = 300;
 
 /**
- * Returns the payment quote TTL in seconds.
+ * Returns the payment quote TTL in milliseconds.
  * Reads FORTEXA_PAYMENT_QUOTE_TTL_SECONDS; falls back to 300 s when the
  * value is absent, non-numeric, or less than 1.
  */
 export function getQuoteTtlMs(): number {
+  return getQuoteTtlSeconds() * 1_000;
+}
+
+export function getQuoteTtlSeconds(): number {
   const parsed = Number(
     process.env.FORTEXA_PAYMENT_QUOTE_TTL_SECONDS ?? DEFAULT_QUOTE_TTL_SECONDS,
   );
@@ -116,7 +129,10 @@ export function getQuoteTtlMs(): number {
  * of the payment flow uses. A quote timestamp that is unparseable, or dated
  * implausibly far in the future, is refused for the same reason.
  */
-function assertQuoteFreshAndPresent(auditEntry: AuditEntry): VerifyPaymentQuoteResult {
+function assertQuoteFreshAndPresent(
+  auditEntry: AuditEntry,
+  nowMs = Date.now(),
+): VerifyPaymentQuoteResult {
   const freshness = validateRequestTimestamp(Date.parse(auditEntry.timestamp), {
     maxPastSkewSeconds: getQuoteTtlSeconds(),
   });
@@ -143,6 +159,15 @@ function assertQuoteFreshAndPresent(auditEntry: AuditEntry): VerifyPaymentQuoteR
       ok: false,
       status: 403,
       error: "Decision is missing an authorized payment quote.",
+    };
+  }
+
+  const expiresAtMs = Date.parse(getQuoteExpiresAt(auditEntry));
+  if (!Number.isFinite(expiresAtMs) || nowMs >= expiresAtMs) {
+    return {
+      ok: false,
+      status: 403,
+      error: "Payment quote has expired. Please re-evaluate the action.",
     };
   }
 
@@ -188,12 +213,32 @@ export function buildPaymentQuoteFromDecision(input: {
   network?: StellarNetworkId;
   nowMs?: number;
 }): PaymentQuote {
-  return buildDecisionReceipt({
-    destination: input.destination,
-    amountXLM: input.amountXLM,
-    memo: input.memo ?? `fortexa:${input.actionId}`,
-    network: input.network,
-  });
+  const nowMs = input.nowMs ?? Date.now();
+  return {
+    ...buildDecisionReceipt({
+      destination: input.destination,
+      amountXLM: input.amountXLM,
+      memo: input.memo ?? `fortexa:${input.actionId}`,
+      network: input.network,
+    }),
+    expiresAt: new Date(nowMs + getQuoteTtlMs()).toISOString(),
+  };
+}
+
+export function isPaymentDecisionCurrent(
+  auditEntry: AuditEntry | undefined,
+  decisionId: string,
+  quoteExpiresAt: string,
+  nowMs = Date.now(),
+): boolean {
+  if (!auditEntry || auditEntry.id !== decisionId || !auditEntry.paymentQuote) {
+    return false;
+  }
+  return (
+    getQuoteExpiresAt(auditEntry) === quoteExpiresAt &&
+    Number.isFinite(Date.parse(quoteExpiresAt)) &&
+    nowMs < Date.parse(quoteExpiresAt)
+  );
 }
 
 export function getQuoteExpiresAt(auditEntry: AuditEntry): string {
@@ -307,15 +352,8 @@ export function verifyPaymentAgainstQuote(
     }
   }
 
-  const expiresAtMs = Date.parse(getQuoteExpiresAt(auditEntry));
-  if (!Number.isFinite(expiresAtMs) || nowMs >= expiresAtMs) {
-    return {
-      ok: false,
-      status: 403,
-      error: "Payment quote has expired. Please re-evaluate the action.",
-    };
-  }
-
+  const gate = assertQuoteFreshAndPresent(auditEntry, nowMs);
+  if (!gate.ok) return gate;
   const { quote } = gate;
 
   const normalizedRequest = {
@@ -407,7 +445,7 @@ export type VerifySignedPaymentQuoteResult =
  * in-process still carries the original string, so both shapes are normalized.
  */
 function readTextMemoValue(memo: Memo): string | null {
-  if (memo.type !== MemoText) {
+  if (memo.type !== "text") {
     return null;
   }
 
@@ -470,7 +508,7 @@ export function verifySignedPaymentAgainstQuote(
 
   const gate = assertQuoteFreshAndPresent(auditEntry);
   if (!gate.ok) {
-    return gate;
+    return { ok: false, status: gate.status, error: gate.error };
   }
   const { quote } = gate;
 

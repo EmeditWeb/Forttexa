@@ -53,10 +53,10 @@ describe("inspecting the stored fixtures", () => {
     const report = await inspectPolicyDirectory(FIXTURES);
 
     expect(report.summary).toEqual({
-      total: 11,
+      total: 13,
       current: 4,
       migratable: 3,
-      rejected: 4,
+      rejected: 6,
       unreadable: 0,
       ignored: 0,
     });
@@ -66,7 +66,9 @@ describe("inspecting the stored fixtures", () => {
       ["permissive.json", "current"],
       ["policy-current-valid.json", "current"],
       ["policy-malformed-types.json", "rejected"],
+      ["policy-mid-migration-failure.json", "rejected"],
       ["policy-older-missing-allowed-hours.json", "migratable"],
+      ["policy-unknown-version.json", "rejected"],
       ["strict.json", "current"],
       ["v0-empty-policy.json", "rejected"],
       ["v0-legacy-missing-arrays.json", "rejected"],
@@ -298,7 +300,7 @@ describe("run and exit codes", () => {
     const result = await run([FIXTURES, "--json"]);
     const parsed = JSON.parse(result.output);
     expect(parsed.exitCode).toBe(result.exitCode);
-    expect(parsed.summary.rejected).toBe(4);
+    expect(parsed.summary.rejected).toBe(6);
   });
 });
 

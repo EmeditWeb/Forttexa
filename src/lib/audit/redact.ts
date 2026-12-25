@@ -2,16 +2,16 @@
  * List of fields that should be redacted in audit rows
  */
 const SECRET_FIELDS = new Set([
-  'secret',
-  'privateKey',
-  'apiKey',
-  'password',
-  'token',
-  'authorization',
-  'accessToken',
-  'refreshToken',
-  'seed',
-  'mnemonic'
+  "secret",
+  "privatekey",
+  "apikey",
+  "password",
+  "token",
+  "authorization",
+  "accesstoken",
+  "refreshtoken",
+  "seed",
+  "mnemonic",
 ]);
 
 /**
@@ -30,8 +30,8 @@ function redactObject(obj: unknown): unknown {
 
   const result: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(obj)) {
-    if (SECRET_FIELDS.has(key.toLowerCase())) {
-      result[key] = '[REDACTED]';
+    if (SECRET_FIELDS.has(key.trim().toLowerCase())) {
+      result[key] = "[REDACTED]";
     } else if (typeof value === 'object' && value !== null) {
       result[key] = redactObject(value);
     } else {
@@ -50,6 +50,21 @@ function redactObject(obj: unknown): unknown {
 export function redactSecrets<T extends { details: unknown }>(row: T): T {
   return {
     ...row,
-    details: redactObject(row.details)
+    details: redactObject(row.details),
   };
+}
+
+export function redactAuditExportPayload<T>(payload: T): T {
+  return redactObject(payload) as T;
+}
+
+export function redactAuditExportEntriesByUser<T>(
+  entriesByUser: Record<string, T[]>,
+): Record<string, T[]> {
+  return Object.fromEntries(
+    Object.entries(entriesByUser).map(([userId, entries]) => [
+      userId,
+      entries.map((entry) => redactAuditExportPayload(entry)),
+    ]),
+  );
 }

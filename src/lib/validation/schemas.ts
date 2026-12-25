@@ -3,7 +3,6 @@ import { z } from "zod";
 import { withMemoByteLimit } from "@/lib/stellar/memo";
 import { parseXlmNumberToStroops } from "@/lib/stellar/stroops";
 import {
-  isValidPaymentAmountNumber,
   isValidPaymentAmountString,
   PAYMENT_AMOUNT_ERROR,
 } from "@/lib/stellar/verify-payment-quote";
@@ -57,7 +56,9 @@ const agentActionShape = {
   kind: actionKindSchema,
   target: z.string().min(3).max(400),
   domain: z.string().min(3).max(255),
-  amountXLM: z.number().positive().max(100000),
+  amountXLM: z.number().positive().max(100000).refine(withinAssetDecimals, {
+    message: ASSET_DECIMAL_ERROR,
+  }),
   tool: z.string().min(1).max(120).optional(),
   outputPreview: z.string().min(1).max(2000).optional(),
   metadata: z.record(z.string(), metadataValueSchema).optional(),

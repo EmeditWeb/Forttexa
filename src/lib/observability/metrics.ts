@@ -480,6 +480,17 @@ export function toPrometheusText() {
     );
   }
 
+  push(renderHelpLine("fortexa_request_errors_total", "Total API errors by route/method"));
+  push(renderTypeLine("fortexa_request_errors_total", "counter"));
+  push(renderHelpLine("fortexa_request_duration_ms_p95", "P95 request duration in milliseconds"));
+  push(renderTypeLine("fortexa_request_duration_ms_p95", "gauge"));
+  for (const route of snapshot.routes) {
+    push(
+      renderMetricLine("fortexa_request_errors_total", { route: route.route, method: route.method }, route.errorCount),
+      renderMetricLine("fortexa_request_duration_ms_p95", { route: route.route, method: route.method }, route.p95DurationMs),
+    );
+  }
+
   // Rolled-up enforcement counters. These are always emitted (zero-initialised) so
   // alerting rules and Grafana panels stay valid on a freshly started process, and
   // so the scrape reports exactly the numbers the ops dashboard renders.

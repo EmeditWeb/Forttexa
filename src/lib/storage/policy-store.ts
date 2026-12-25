@@ -5,6 +5,7 @@ import { runWithDatabase } from "@/lib/storage/db";
 import { getFortexaStoreDir, getFortexaStorePath } from "@/lib/storage/paths";
 import type { PolicyConfig } from "@/lib/types/domain";
 import { measureStorageOperation } from "@/lib/observability/storage-metrics";
+import { parseStoredPolicy } from "@/lib/policy/migrations";
 
 const storePath = getFortexaStorePath("policy.json");
 const historyPath = getFortexaStorePath("policy-history.json");
@@ -477,6 +478,58 @@ export async function getPolicyHistory(limit = 20) {
       updatedBy: entry.updatedBy,
       policy: normalizePolicy(entry.policy),
     }));
+  });
+}
+
+export async function getPolicyVersionByNumber(version: number) {
+  return measureStorageOperation("policy", "read", async () => {
+    const initialized = await ensureDbPolicyState();
+    if (initialized.available) {
+      const db = await runWithDatabase("getPolicyVersionByNumber", async (pool) => {
+        const result = await pool.query<{
+          version: number;
+          updated_at: string;
+          updated_by: string | null;
+          policy: PolicyConfig;
+        }>(
+          `
+            SELECT version, updated_at, updated_by, policy
+            FROM fortexa_policy_history
+            WHERE version = $1
+            LIMIT 1
+          `,
+          [version],
+        );
+        const row = result.rows[0];
+        return row
+          ? {
+              version: row.version,
+              updatedAt: new Date(row.updated_at).toISOString(),
+              updatedBy: row.updated_by ?? undefined,
+              policy: normalizePolicy(row.policy),
+            }
+          : null;
+      });
+
+      if (db.available) {
+        if (!db.value) {
+          throw new Error(`Policy version v${version} not found in history.`);
+        }
+        return db.value;
+      }
+    }
+
+    const history = await readHistoryStore();
+    const entry = (history.entries ?? []).find((candidate) => candidate.version === version);
+    if (!entry) {
+      throw new Error(`Policy version v${version} not found in history.`);
+    }
+    return {
+      version: entry.version,
+      updatedAt: entry.updatedAt,
+      updatedBy: entry.updatedBy,
+      policy: normalizePolicy(entry.policy),
+    };
   });
 }
 

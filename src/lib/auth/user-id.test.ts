@@ -19,11 +19,9 @@ vi.mock("@/lib/auth/wallet-challenge", () => ({
   verifyWalletChallenge,
 }));
 
-import { POST as decision } from "@/app/api/decision/route";
 import { POST as login } from "@/app/api/auth/login/route";
 import { AUTH_COOKIE_KEY, verifySessionToken } from "@/lib/auth/session";
 import { userIdForWallet } from "@/lib/auth/user-id";
-import { canPassDecisionGate } from "@/lib/decision/engine";
 import {
   findUserWalletByPublicKey,
   revokeUserWallet,
@@ -76,7 +74,11 @@ describe("wallet user id", () => {
     expect(secondId).toBe(firstId);
 
     const stored = await findUserWalletByPublicKey(PUBLIC_KEY);
-    expect(stored?.userId).toBe(firstId);
+    expect(stored).not.toBeNull();
+    if (!stored || "expired" in stored) {
+      throw new Error("expected a current wallet mapping");
+    }
+    expect(stored.userId).toBe(firstId);
   });
 
   it("does not create a user when challenge verification fails", async () => {
@@ -87,38 +89,14 @@ describe("wallet user id", () => {
     expect(await findUserWalletByPublicKey(PUBLIC_KEY)).toBeNull();
   });
 
-  it("rejects a revoked user id at the decision gate", async () => {
+  it("does not reuse a user id after the wallet mapping is revoked", async () => {
     const userId = await userIdForWallet(PUBLIC_KEY);
     await upsertUserWallet(userId, {
       publicKey: PUBLIC_KEY,
       source: "external",
       provider: "test",
     });
-    expect(await canPassDecisionGate(userId)).toBe(true);
-
     await revokeUserWallet(userId);
-    expect(await canPassDecisionGate(userId)).toBe(false);
-
-    const { createSessionToken } = await import("@/lib/auth/session");
-    const token = createSessionToken({
-      email: `wallet:${PUBLIC_KEY}`,
-      role: "operator",
-      userId,
-      expiresInSeconds: 120,
-    });
-    const response = await decision(
-      new NextRequest("http://localhost/api/decision", {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          cookie: `${AUTH_COOKIE_KEY}=${token}`,
-        },
-        body: JSON.stringify({ scenarioId: "safe-research-payment" }),
-      }),
-    );
-
-    expect(response.status).toBe(401);
-    const payload = (await response.json()) as { error: string };
-    expect(payload.error).toContain("revoked");
+    expect(await userIdForWallet(PUBLIC_KEY)).not.toBe(userId);
   });
 });

@@ -2,7 +2,7 @@ declare global {
   var MOCK_SESSION_PUBLIC_KEY: string | undefined;
 }
 
-import { Account, Asset, Keypair, Networks, Operation, TransactionBuilder } from "@stellar/stellar-sdk";
+import { Account, Asset, Keypair, Memo, Networks, Operation, TransactionBuilder } from "@stellar/stellar-sdk";
 import { NextRequest } from "next/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -65,10 +65,18 @@ vi.mock("@/lib/storage/user-wallet-store", () => ({
 }));
 
 vi.mock("@/lib/storage/audit-store", () => ({ getAuditEntryById: vi.fn(async () => ({ id: "decision-1" })) }));
-vi.mock("@/lib/stellar/verify-payment-quote", async (importOriginal) => ({
-  ...await importOriginal<typeof import("@/lib/stellar/verify-payment-quote")>(),
-  isPaymentDecisionCurrent: vi.fn(() => true),
-}));
+vi.mock("@/lib/stellar/verify-payment-quote", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("@/lib/stellar/verify-payment-quote")>();
+  return {
+    ...actual,
+    validateDecisionReceipt: vi.fn(
+      (receipt: unknown) =>
+        verifyQuoteMock(receipt) ?? actual.validateDecisionReceipt(receipt),
+    ),
+    isPaymentDecisionCurrent: vi.fn(() => true),
+  };
+});
 vi.mock("@/lib/stellar/payment-build-authorization", async (importOriginal) => ({
   ...await importOriginal<typeof import("@/lib/stellar/payment-build-authorization")>(),
   verifyBuildAuthorization: vi.fn(() => true),
@@ -119,7 +127,7 @@ function buildSignedXdr(
   memo = "approved-memo",
 ) {
   const account = new Account(sourcePublicKey, "1");
-  const tx = new TransactionBuilder(account, {
+  const builder = new TransactionBuilder(account, {
     fee: "100",
     networkPassphrase: Networks.TESTNET,
   })
@@ -129,10 +137,11 @@ function buildSignedXdr(
         asset: Asset.native(),
         amount,
       }),
-    )
-    .addMemo(memo ? Memo.text(memo) : undefined)
-    .setTimeout(180)
-    .build();
+    );
+  if (memo) {
+    builder.addMemo(Memo.text(memo));
+  }
+  const tx = builder.setTimeout(180).build();
   tx.sign(signerKp);
   return tx.toXDR();
 }
@@ -170,8 +179,10 @@ beforeEach(() => {
 describe("POST /api/stellar/submit-signed - source wallet verification", () => {
   it("accepts a submission whose XDR source matches the session wallet and the decision receipt", async () => {
     const walletKp = Keypair.random();
+    const destination = Keypair.random().publicKey();
     globalThis.MOCK_SESSION_PUBLIC_KEY = walletKp.publicKey();
-    const signedXdr = buildSignedXdr(walletKp, walletKp.publicKey());
+    const signedXdr = buildSignedXdr(walletKp, walletKp.publicKey(), destination);
+    const decisionReceipt = makeDecisionReceipt(destination);
 
     vi.mocked(getUserWallet).mockResolvedValue({
       userId: "user-1",
@@ -187,7 +198,7 @@ describe("POST /api/stellar/submit-signed - source wallet verification", () => {
     vi.mocked(stellarSubmitSignedRequestSchema.safeParse).mockReturnValue({
       success: true,
       data: { signedXdr, decisionReceipt },
-    } as ReturnType<typeof stellarSubmitSignedRequestSchema.safeParse>);
+    } as unknown as ReturnType<typeof stellarSubmitSignedRequestSchema.safeParse>);
 
     const response = await POST(buildRequest({ signedXdr, decisionReceipt }));
     const body = await response.json();
@@ -281,7 +292,17 @@ describe("POST /api/stellar/submit-signed - source wallet verification", () => {
 
   it("rejects a signed payment when its decision does not allow execution", async () => {
     const walletKp = Keypair.random();
-    const signedXdr = buildSignedXdr(walletKp, walletKp.publicKey());
+    const destination = Keypair.random().publicKey();
+    const signedXdr = buildSignedXdr(
+      walletKp,
+      walletKp.publicKey(),
+      destination,
+    );
+    const decisionReceipt = makeDecisionReceipt(
+      destination,
+      "1",
+      "approved-memo",
+    );
     vi.mocked(getUserWallet).mockResolvedValue({
       userId: "user-1",
       publicKey: walletKp.publicKey(),
@@ -291,12 +312,12 @@ describe("POST /api/stellar/submit-signed - source wallet verification", () => {
     });
     vi.mocked(readJsonBody).mockResolvedValue({
       ok: true,
-      data: { signedXdr, auditEntryId: "00000000-0000-4000-8000-000000000000" },
+      data: { signedXdr, decisionReceipt },
     });
     vi.mocked(stellarSubmitSignedRequestSchema.safeParse).mockReturnValue({
       success: true,
-      data: { signedXdr, auditEntryId: "00000000-0000-4000-8000-000000000000" },
-    } as ReturnType<typeof stellarSubmitSignedRequestSchema.safeParse>);
+      data: { signedXdr, decisionReceipt },
+    } as unknown as ReturnType<typeof stellarSubmitSignedRequestSchema.safeParse>);
     verifyQuoteMock.mockReturnValueOnce({
       ok: false,
       status: 403,

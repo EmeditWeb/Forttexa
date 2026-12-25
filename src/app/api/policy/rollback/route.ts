@@ -70,28 +70,9 @@ export async function POST(request: NextRequest) {
     const targetEntry = await getPolicyVersionByNumber(parsed.data.targetVersion);
     const conflicts = await collectRollbackConflicts(targetEntry.policy);
 
-    const records = await getAllIdempotencyRecords();
-    const conflictingIds: string[] = [];
+    const conflictingIds = conflicts.map((conflict) => conflict.paymentId);
 
-    for (const record of records) {
-      const entry = await getAuditEntryById(record.userId, record.idempotencyKey);
-      if (!entry) continue;
-
-      const currentAllowed = entry.decision === "APPROVE" || entry.decision === "WARN";
-      if (!currentAllowed) continue;
-
-      const usage = await getDailyUsage(record.userId);
-      const proposed = await evaluateDecision(entry.action, targetPolicy, usage);
-      const proposedAllowed = proposed.decision === "APPROVE" || proposed.decision === "WARN";
-
-      // Also reject if destination, amount, or memo changes. In Fortexa those are dictated by the action/quote, 
-      // but to satisfy strict requirements, we consider any case where allow -> deny to be a conflict.
-      if (!proposedAllowed) {
-        conflictingIds.push(record.idempotencyKey);
-      }
-    }
-
-    if (conflictingIds.length > 0) {
+    if (conflicts.length > 0) {
       logWarn("Policy rollback rejected due to conflicts", {
         ...context,
         userId: auth.session.userId,

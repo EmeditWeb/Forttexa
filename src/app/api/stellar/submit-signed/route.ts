@@ -1,5 +1,9 @@
 import { NextRequest } from "next/server";
-import { TransactionBuilder, type Operation } from "@stellar/stellar-sdk";
+import {
+  FeeBumpTransaction,
+  TransactionBuilder,
+  type Operation,
+} from "@stellar/stellar-sdk";
 
 import { requireAuth } from "@/lib/auth/require-auth";
 import { isLoginAuthorizationPayload } from "@/lib/auth/wallet-challenge";
@@ -15,7 +19,11 @@ import {
 import { recordStellarSubmitResult } from "@/lib/observability/metrics";
 import { getProtectedPaymentFlowReadinessReport } from "@/lib/readiness/production";
 import { consumeRateLimit, rateLimitHeaders } from "@/lib/security/rate-limit";
-import { decodeSignedXdrSourceAccount, submitSignedTransactionXdr, verifySignedXdrSigner } from "@/lib/stellar/client";
+import {
+  decodeSignedXdrSourceAccount,
+  submitSignedTransactionXdr,
+  verifySignedXdrSigner,
+} from "@/lib/stellar/client";
 import { getStellarExplorerTransactionUrl } from "@/lib/stellar/network";
 import { assertStellarNetworkConfig } from "@/lib/stellar/network-config";
 import { validateDecisionReceipt } from "@/lib/stellar/verify-payment-quote";
@@ -45,6 +53,10 @@ type HorizonErrorContext = {
   nextStep: string;
 };
 
+type SignedXdrDestinationResult =
+  | { ok: true; destination: string }
+  | { ok: false; reason: "malformed" };
+
 /**
  * Best-effort destination extraction from a signed XDR for gate checking.
  * Runs before validation; a malformed envelope simply reports no destination
@@ -58,7 +70,10 @@ function extractSignedXdrDestination(
   }
 
   try {
-    return decodeSignedXdrDestination(signedXdr);
+    const decoded = decodeSignedXdrSourceAccount(signedXdr);
+    return decoded.ok && decoded.payment
+      ? { ok: true, destination: decoded.payment.destination }
+      : { ok: false, reason: "malformed" };
   } catch {
     return { ok: false, reason: "malformed" };
   }
@@ -134,7 +149,9 @@ function verifySignedXdrMatchesDecisionReceipt(
     };
   }
 
-  const paymentOp = decoded.operations.find(isPaymentOperation);
+  const transaction =
+    decoded instanceof FeeBumpTransaction ? decoded.innerTransaction : decoded;
+  const paymentOp = transaction.operations.find(isPaymentOperation);
   if (!paymentOp) {
     return {
       ok: false,
@@ -152,7 +169,7 @@ function verifySignedXdrMatchesDecisionReceipt(
     destination: paymentOp.destination?.trim().toUpperCase(),
     amountXLM: String(paymentOp.amount ?? "0"),
     asset: "native",
-    memo: decoded.memo?.type === "text" ? String(decoded.memo.value ?? "") : "",
+    memo: transaction.memo?.type === "text" ? String(transaction.memo.value ?? "") : "",
     network,
   };
 
@@ -204,21 +221,6 @@ function verifySignedXdrMatchesDecisionReceipt(
       error:
         "Signed transaction network does not match the authorized payment decision receipt.",
       field: "network",
-    };
-  }
-
-  const expectedHash = validation.normalized.receiptHash;
-  if (
-    expectedHash &&
-    receipt.receiptHash &&
-    expectedHash !== receipt.receiptHash
-  ) {
-    return {
-      ok: false,
-      status: 403,
-      error:
-        "Signed transaction does not match the authorized payment decision receipt.",
-      field: "amountXLM",
     };
   }
 
@@ -288,6 +290,10 @@ export async function POST(request: NextRequest) {
       requestBody,
       requestBodyTooLarge,
     });
+  let claim:
+    | { userId: string; idempotencyKey: string; requestHash: string }
+    | undefined;
+  let externalSubmitAccepted = false;
 
   // Enforce JSON content type before doing any other work so unsupported
   // payloads get a stable 415 instead of a generic parse failure.
@@ -404,7 +410,185 @@ export async function POST(request: NextRequest) {
         headers: rateLimitHeaders(rate),
       });
     }
+
+    const payload = parsedPayload.data;
+    const sessionWallet = auth.session.publicKey;
+    if (!sessionWallet) {
+      return respond(request, {
+        route: "/api/stellar/submit-signed",
+        startedAtMs,
+        status: 401,
+        body: { error: "Session missing wallet key." },
+        headers: rateLimitHeaders(rate),
+      });
+    }
+
+    const assignedWallet = await getUserWallet(userId);
+    if (!assignedWallet || "expired" in assignedWallet) {
+      return respond(request, {
+        route: "/api/stellar/submit-signed",
+        startedAtMs,
+        status: 401,
+        body: {
+          error: assignedWallet
+            ? "Session wallet mapping has expired."
+            : "No session wallet mapping found for this user.",
+        },
+        headers: rateLimitHeaders(rate),
+      });
+    }
+
+    const sourceResult = decodeSignedXdrSourceAccount(payload.signedXdr);
+    if (!sourceResult.ok) {
+      recordStellarSubmitResult("validation_failure");
+      return respond(request, {
+        route: "/api/stellar/submit-signed",
+        startedAtMs,
+        status: 400,
+        body: { error: "Signed XDR could not be decoded." },
+        headers: rateLimitHeaders(rate),
+      });
+    }
+
+    const receiptCheck = verifySignedXdrMatchesDecisionReceipt(
+      payload.signedXdr,
+      payload.decisionReceipt,
+    );
+    if (!receiptCheck.ok) {
+      recordStellarSubmitResult("validation_failure");
+      return respond(request, {
+        route: "/api/stellar/submit-signed",
+        startedAtMs,
+        status: receiptCheck.status ?? 403,
+        body: { error: receiptCheck.error, field: receiptCheck.field },
+        headers: rateLimitHeaders(rate),
+      });
+    }
+
+    if (sourceResult.sourceAccount !== assignedWallet.publicKey) {
+      recordStellarSubmitResult("source_wallet_mismatch");
+      return respond(request, {
+        route: "/api/stellar/submit-signed",
+        startedAtMs,
+        status: 403,
+        body: { error: "Signed transaction source account does not match your linked wallet." },
+        headers: rateLimitHeaders(rate),
+      });
+    }
+    if (!verifySignedXdrSigner(payload.signedXdr, assignedWallet.publicKey)) {
+      recordStellarSubmitResult("signer_wallet_mismatch");
+      return respond(request, {
+        route: "/api/stellar/submit-signed",
+        startedAtMs,
+        status: 403,
+        body: { error: "Signed transaction signer does not match your linked wallet." },
+        headers: rateLimitHeaders(rate),
+      });
+    }
+
+    const headerKey = request.headers.get("idempotency-key")?.trim();
+    const bodyKey = payload.idempotencyKey?.trim();
+    if (headerKey && bodyKey && headerKey !== bodyKey) {
+      return respond(request, {
+        route: "/api/stellar/submit-signed",
+        startedAtMs,
+        status: 400,
+        body: { error: "Header and body idempotency keys must match." },
+        headers: rateLimitHeaders(rate),
+      });
+    }
+    const rawIdempotencyKey = headerKey || bodyKey;
+    if (rawIdempotencyKey) {
+      const validatedKey = validateIdempotencyKey(rawIdempotencyKey);
+      if (!validatedKey.ok) {
+        return respond(request, {
+          route: "/api/stellar/submit-signed",
+          startedAtMs,
+          status: 400,
+          body: { error: validatedKey.error },
+          headers: rateLimitHeaders(rate),
+        });
+      }
+      const idempotencyKey = validatedKey.key;
+      const requestHash = hashCanonicalPaymentBody(idempotencyKey, payload);
+      const resolution = await beginIdempotentSubmit(userId, idempotencyKey, requestHash, {
+        inFlightWaitMs: getIdempotencyInFlightWaitMs(),
+      });
+      if (resolution.outcome === "replay") {
+        recordStellarSubmitResult("idempotency_replay");
+        return respond(request, {
+          route: "/api/stellar/submit-signed",
+          startedAtMs,
+          status: resolution.record.statusCode ?? 200,
+          body: resolution.record.result,
+          headers: { ...rateLimitHeaders(rate), "Idempotency-Replayed": "true" },
+        });
+      }
+      if (resolution.outcome !== "claimed") {
+        recordStellarSubmitResult("idempotency_conflict");
+        const isConflict = resolution.outcome === "conflict";
+        return respond(request, {
+          route: "/api/stellar/submit-signed",
+          startedAtMs,
+          status: 409,
+          body: {
+            error:
+              isConflict
+                ? "Idempotency-Key was already used with a different signed transaction."
+                : "An identical payment submission is already in progress.",
+            ...(!isConflict ? { code: "idempotency_in_flight" } : {}),
+          },
+          headers: {
+            ...rateLimitHeaders(rate),
+            "Idempotency-Replayed": "false",
+            "Retry-After": "1",
+          },
+        });
+      }
+      claim = { userId, idempotencyKey, requestHash };
+    }
+
+    const submitted = await submitSignedTransactionXdr(payload.signedXdr);
+    externalSubmitAccepted = true;
+    const responseBody = {
+      ok: true,
+      userId,
+      transactionHash: submitted.hash,
+      payment: submitted,
+      explorerUrl: getStellarExplorerTransactionUrl(submitted.hash),
+    };
+    if (claim) {
+      try {
+        await completeIdempotentSubmit(
+          claim.userId,
+          claim.idempotencyKey,
+          claim.requestHash,
+          { statusCode: 200, transactionId: submitted.hash, result: responseBody },
+        );
+      } catch (error) {
+        logError("Submit signed result could not be persisted", {
+          ...context,
+          userId,
+          detail: error instanceof Error ? error.message : "unknown",
+        });
+      }
+    }
+    recordStellarSubmitResult("success");
+    return respond(request, {
+      route: "/api/stellar/submit-signed",
+      startedAtMs,
+      status: 200,
+      body: responseBody,
+      headers: {
+        ...rateLimitHeaders(rate),
+        ...(claim ? { "Idempotency-Replayed": "false" } : {}),
+      },
+    });
   } catch (error) {
+    if (claim && !externalSubmitAccepted) {
+      await abortIdempotentSubmit(claim.userId, claim.idempotencyKey, claim.requestHash)
+        .catch(() => false);
+    }
     logError("Submit signed route internal error", {
       ...context,
       detail: error instanceof Error ? error.message : "unknown",

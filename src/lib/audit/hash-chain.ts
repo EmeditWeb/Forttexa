@@ -4,6 +4,42 @@ import type { AuditEntry } from "@/lib/types/domain";
 
 export const GENESIS_HASH = "0".repeat(64);
 
+export type ChainVerificationResult =
+  | { valid: true; checkedCount: number; legacyCount: number }
+  | {
+      valid: false;
+      reason: string;
+      entryId?: string;
+      index?: number;
+      checkedCount: number;
+      legacyCount: number;
+    };
+
+export interface ChainBoundaries {
+  firstEntryHash?: string;
+  lastEntryHash?: string;
+}
+
+export const DEFAULT_MAX_CHAIN_ROWS = 10_000;
+
+export class AuditChainError extends Error {
+  readonly code: string;
+  readonly details?: Record<string, unknown>;
+
+  constructor(code: string, message: string, details?: Record<string, unknown>) {
+    super(message);
+    this.name = "AuditChainError";
+    this.code = code;
+    this.details = details;
+  }
+}
+
+export interface VerifiedChain {
+  entries: AuditEntry[];
+  boundaries: ChainBoundaries;
+  result: ChainVerificationResult;
+}
+
 function canonicalize(value: unknown): unknown {
   if (Array.isArray(value)) {
     return value.map(canonicalize);
@@ -42,23 +78,116 @@ export function computeEntryHash(
 }
 
 /**
- * Verifies the integrity of a hash chain for a sequence of audit rows.
- * @param rows Array of audit rows to verify
- * @returns true if the hash chain is valid, false otherwise
+ * Verifies either the stored raw links or complete audit entries. Raw link
+ * rows retain the boolean contract used by storage; AuditEntry rows receive a
+ * detailed result that also checks their canonical content hashes.
  */
-export function verifyHashChain(rows: Array<{ hash: string; previousHash: string }>): boolean {
-  if (rows.length === 0) return true;
+export function getChainBoundaries(entries: AuditEntry[]): ChainBoundaries {
+  const hashed = [...entries]
+    .filter((entry) => Boolean(entry.entryHash && entry.previousHash))
+    .sort((left, right) =>
+      left.timestamp < right.timestamp ? -1 : left.timestamp > right.timestamp ? 1 : 0,
+    );
+  const firstEntryHash = hashed[0]?.entryHash;
+  const lastEntryHash = hashed.at(-1)?.entryHash;
+  return firstEntryHash && lastEntryHash ? { firstEntryHash, lastEntryHash } : {};
+}
 
-  for (let i = 1; i < rows.length; i++) {
-    const current = rows[i];
-    const previous = rows[i - 1];
+type RawHashRow = { hash: string; previousHash: string };
 
-    if (current.previousHash !== previous.hash) {
-      return false;
+export function verifyHashChain(
+  entries: AuditEntry[],
+  boundaries?: ChainBoundaries,
+): ChainVerificationResult;
+export function verifyHashChain(rows: RawHashRow[]): boolean;
+export function verifyHashChain(
+  entries: AuditEntry[] | RawHashRow[],
+  boundaries?: ChainBoundaries,
+): ChainVerificationResult | boolean {
+  if (entries.length > 0 && "hash" in entries[0] && !("entryHash" in entries[0])) {
+    const rows = entries as RawHashRow[];
+    for (let i = 1; i < rows.length; i++) {
+      if (rows[i]!.previousHash !== rows[i - 1]!.hash) return false;
     }
+    return true;
   }
 
-  return true;
+  const sorted = [...entries as AuditEntry[]].sort((left, right) =>
+    left.timestamp < right.timestamp ? -1 : left.timestamp > right.timestamp ? 1 : 0,
+  );
+  let expectedPreviousHash = GENESIS_HASH;
+  let checkedCount = 0;
+  let legacyCount = 0;
+  let firstHashedEntryHash: string | undefined;
+  let lastHashedEntryHash: string | undefined;
+
+  for (let index = 0; index < sorted.length; index++) {
+    const entry = sorted[index]!;
+    if (!entry.entryHash || !entry.previousHash) {
+      legacyCount++;
+      continue;
+    }
+
+    const isFirstHashedEntry = firstHashedEntryHash === undefined;
+    const previousHashValid = isFirstHashedEntry
+      ? boundaries?.firstEntryHash !== undefined || entry.previousHash === GENESIS_HASH
+      : entry.previousHash === expectedPreviousHash;
+    if (!previousHashValid) {
+      return {
+        valid: false,
+        reason: "previousHash mismatch — entry may be reordered or a prior entry was deleted",
+        entryId: entry.id,
+        index,
+        checkedCount,
+        legacyCount,
+      };
+    }
+
+    const recomputed = computeEntryHash({ ...entry, previousHash: entry.previousHash });
+    if (entry.entryHash !== recomputed) {
+      return {
+        valid: false,
+        reason: "entryHash mismatch — entry content may have been modified",
+        entryId: entry.id,
+        index,
+        checkedCount,
+        legacyCount,
+      };
+    }
+
+    expectedPreviousHash = entry.entryHash;
+    firstHashedEntryHash ??= entry.entryHash;
+    lastHashedEntryHash = entry.entryHash;
+    checkedCount++;
+  }
+
+  if (
+    boundaries?.firstEntryHash !== undefined &&
+    firstHashedEntryHash !== boundaries.firstEntryHash
+  ) {
+    return {
+      valid: false,
+      reason: "chain start boundary mismatch — the first exported record may have been deleted",
+      entryId: sorted.find((entry) => entry.entryHash)?.id,
+      checkedCount,
+      legacyCount,
+    };
+  }
+
+  if (
+    boundaries?.lastEntryHash !== undefined &&
+    lastHashedEntryHash !== boundaries.lastEntryHash
+  ) {
+    return {
+      valid: false,
+      reason: "chain end boundary mismatch — the last exported record may have been deleted",
+      entryId: [...sorted].reverse().find((entry) => entry.entryHash)?.id,
+      checkedCount,
+      legacyCount,
+    };
+  }
+
+  return { valid: true, checkedCount, legacyCount };
 }
 
 /**
@@ -86,5 +215,7 @@ export function verifyAuditChain(
     );
   }
 
-  return -1;
+  const boundaries = options.boundaries ?? getChainBoundaries(entries);
+  const result = verifyHashChain(entries, boundaries) as ChainVerificationResult;
+  return { entries, boundaries, result };
 }
