@@ -8,6 +8,12 @@ import { Button } from "@/components/ui/button";
 import { resolveWalletCardState, type WalletCardState } from "@/lib/auth/session-wallet";
 import { useAuthSession } from "@/lib/auth/use-auth-session";
 import {
+  BalanceRefreshController,
+  describeBalanceChange,
+  formatStroopsAsXlm,
+  type BalanceChange,
+} from "@/lib/stellar/balance-tracker";
+import {
   HorizonErrorCategory,
   classifyHorizonError,
   getHorizonRecoveryPlan,
@@ -24,6 +30,8 @@ type WalletData = {
   provider?: string;
   publicKey?: string;
   balance?: string;
+  balanceStroops?: string;
+  observedAt?: string;
   message?: string;
   error?: string;
   errorCategory?: HorizonErrorCategory;
@@ -31,6 +39,30 @@ type WalletData = {
   retryable?: boolean;
   network?: string;
 };
+
+/** Accessible summary of the last successful balance change. */
+function BalanceChangeSummary({ change }: { change: BalanceChange | null }) {
+  if (!change) return null;
+  const delta = BigInt(change.deltaStroops);
+  return (
+    <p
+      role="status"
+      aria-live="polite"
+      data-testid="wallet-balance-change"
+      data-delta-stroops={change.deltaStroops}
+      className={cn(
+        "mt-2 text-xs",
+        delta > 0n
+          ? "text-emerald-300"
+          : delta < 0n
+            ? "text-rose-300"
+            : "text-[hsl(var(--muted-foreground))]",
+      )}
+    >
+      {describeBalanceChange(change)}
+    </p>
+  );
+}
 
 type WalletBalanceError = Error & {
   horizonCategory?: HorizonErrorCategory;
@@ -282,8 +314,21 @@ export function WalletStatusCard({
   const [currentError, setCurrentError] = useState<CurrentError | null>(null);
   const [loading, setLoading] = useState(false);
   const [copyState, setCopyState] = useState<CopyState>("idle");
+  const [balanceChange, setBalanceChange] = useState<BalanceChange | null>(null);
   const copyResetTimeout = useRef<ReturnType<typeof setTimeout> | null>(null);
   const retryAbortRef = useRef<AbortController | null>(null);
+  const balanceController = useRef<BalanceRefreshController>(new BalanceRefreshController());
+
+  const connectedAccount = connectedAccountOverride === undefined ? detectedAccount : connectedAccountOverride;
+  const linkedAccountKey = `${session.wallet ?? ""}|${connectedAccount ?? ""}`;
+
+  // Reset the in-memory baseline whenever the linked account or session wallet
+  // changes. This also invalidates any refresh that is still in flight.
+  useEffect(() => {
+    balanceController.current?.reset();
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- clears the change summary when the baseline resets
+    setBalanceChange(null);
+  }, [linkedAccountKey]);
 
   const recordFailure = (error: unknown, category: HorizonErrorCategory) => {
     const plan = getHorizonRecoveryPlan(category, {
@@ -309,6 +354,7 @@ export function WalletStatusCard({
     retryAbortRef.current = controller;
 
     const loadWallet = async () => {
+      const token = balanceController.current!.beginRefresh();
       setLoading(true);
       setCurrentError(null);
       const result = await retryHorizonRead({
@@ -318,6 +364,10 @@ export function WalletStatusCard({
       });
       if (!isActive || controller.signal.aborted) return;
       if (result.ok) {
+        const balanceResult = balanceController.current!.acceptResponse(token, result.value);
+        if (balanceResult.status === "applied") {
+          setBalanceChange(balanceController.current!.getLastChange());
+        }
         recordSuccess(result.value);
       } else if (!result.cancelled) {
         recordFailure(result.error, result.category);
@@ -342,8 +392,7 @@ export function WalletStatusCard({
       }
     };
     // Account or session wallet changes cancel the in-flight read and its retries.
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- handlers close over stable setters only
-  }, [connectedAccountOverride, session.wallet, session.userId]);
+  }, [connectedAccountOverride, linkedAccountKey]);
 
   // Recover automatically when the browser comes back online after an offline error.
   useEffect(() => {
@@ -363,7 +412,7 @@ export function WalletStatusCard({
     revoked,
     role: session.role,
     sessionWallet: session.wallet,
-    connectedAccount: connectedAccountOverride === undefined ? detectedAccount : connectedAccountOverride,
+    connectedAccount,
   });
 
   async function handleRevoke() {
@@ -374,6 +423,8 @@ export function WalletStatusCard({
         retryAbortRef.current?.abort();
         setLoading(false);
         setRevoked(true);
+        balanceController.current?.reset();
+        setBalanceChange(null);
         setData(null);
         setLastObservation(null);
         setCurrentError(null);
@@ -388,6 +439,7 @@ export function WalletStatusCard({
     retryAbortRef.current?.abort();
     const controller = new AbortController();
     retryAbortRef.current = controller;
+    const token = balanceController.current!.beginRefresh();
     setLoading(true);
     try {
       const result = await retryHorizonRead({
@@ -397,6 +449,10 @@ export function WalletStatusCard({
       });
       if (controller.signal.aborted) return;
       if (result.ok) {
+        const balanceResult = balanceController.current!.acceptResponse(token, result.value);
+        if (balanceResult.status === "applied") {
+          setBalanceChange(balanceController.current!.getLastChange());
+        }
         recordSuccess(result.value);
       } else if (!result.cancelled) {
         recordFailure(result.error, result.category);
@@ -498,6 +554,7 @@ export function WalletStatusCard({
             <RefreshCw aria-hidden="true" className={cn("h-4 w-4", loading && "animate-spin")} />
           </Button>
         </div>
+        <BalanceChangeSummary change={balanceChange} />
         {errorBanner}
       </div>
     );
@@ -522,7 +579,20 @@ export function WalletStatusCard({
           <div className="rounded-xl bg-[hsl(var(--muted)/0.4)] p-4">
             <p className="text-[10px] uppercase tracking-wider text-[hsl(var(--muted-foreground))]">Balance</p>
             <p className="mt-1 text-xl font-semibold">{data.balance ?? "0"} <span className="text-sm font-normal">XLM</span></p>
+            {data.balanceStroops ? (
+              <p className="mt-1 font-mono text-[10px] text-[hsl(var(--muted-foreground))]">
+                {formatStroopsAsXlm(data.balanceStroops)} XLM exact
+              </p>
+            ) : null}
           </div>
+          {balanceChange ? (
+            <div className="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.25)] p-4 sm:col-span-2">
+              <p className="text-[10px] uppercase tracking-wider text-[hsl(var(--muted-foreground))]">
+                Last change
+              </p>
+              <BalanceChangeSummary change={balanceChange} />
+            </div>
+          ) : null}
           {data.network ? (
             <p className="text-xs text-[hsl(var(--muted-foreground))] sm:col-span-2">Network: {data.network}</p>
           ) : null}
