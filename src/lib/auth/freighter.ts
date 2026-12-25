@@ -1,5 +1,76 @@
 const STELLAR_PUBLIC_KEY = /^G[A-Z2-7]{55}$/u;
 
+export type FreighterAccountDetection =
+  | { status: "connected"; account: string }
+  | { status: "disconnected" }
+  | { status: "unavailable"; message: string };
+
+type FreighterAddressClient = {
+  getAddress: () => Promise<{
+    address?: string;
+    error?: string | { message?: string };
+  }>;
+};
+
+function normalizeFreighterError(error: string | { message?: string } | undefined): string | null {
+  if (!error) {
+    return null;
+  }
+  if (typeof error === "string") {
+    return error.trim() || "Freighter account detection is unavailable.";
+  }
+  return error.message?.trim() || "Freighter account detection is unavailable.";
+}
+
+/**
+ * Read the account currently selected in Freighter without prompting for access.
+ * This uses `getAddress` only and never calls `requestAccess`. Access denial,
+ * a missing extension, or an invalid address becomes an `unavailable` result;
+ * an empty address with no error becomes `disconnected`.
+ */
+export async function detectFreighterAccount(options?: {
+  client?: FreighterAddressClient;
+}): Promise<FreighterAccountDetection> {
+  try {
+    const client =
+      options?.client ??
+      ((await import("@stellar/freighter-api")) as unknown as FreighterAddressClient);
+    const result = await client.getAddress();
+    const errorMessage = normalizeFreighterError(result.error);
+
+    if (errorMessage) {
+      const denied = /reject|cancel|denied|declined|refused/i.test(errorMessage);
+      return {
+        status: "unavailable",
+        message: denied ? "Access to the Freighter account was denied." : errorMessage,
+      };
+    }
+
+    const address = result.address?.trim().toUpperCase() ?? "";
+    if (!address) {
+      return { status: "disconnected" };
+    }
+
+    if (!STELLAR_PUBLIC_KEY.test(address)) {
+      return {
+        status: "unavailable",
+        message: "Freighter returned an invalid Stellar public key.",
+      };
+    }
+
+    return { status: "connected", account: address };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Could not read the Freighter account.";
+    const missing = /not installed|no extension|cannot find|freighter is not/i.test(message);
+    return {
+      status: "unavailable",
+      message: missing
+        ? "Freighter extension not found. Install it from freighter.app and refresh."
+        : message,
+    };
+  }
+}
+
 export type FreighterConnectResult =
   | { ok: true; publicKey: string }
   | { ok: false; code: "missing" | "rejected" | "invalid" | "unknown"; message: string };

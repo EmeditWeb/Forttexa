@@ -7,6 +7,7 @@ import {
   getDailyUsage,
 } from "@/lib/storage/audit-store";
 import { getPolicyConfig } from "@/lib/storage/policy-store";
+import { parseXlmNumberToStroops, stroopsToXlmString } from "@/lib/stellar/stroops";
 import type { AgentAction, AuditEntry, DecisionType } from "@/lib/types/domain";
 import type { AgentPlanInput } from "@/lib/validation/schemas";
 
@@ -44,6 +45,35 @@ export type PlanFilterOutcome = {
   allowed: Array<PlanFilterItemResult & { status: "allowed" }>;
   dropped: Array<PlanFilterItemResult & { status: "dropped" }>;
   allowedPaymentTotalXLM: number;
+  allowedPaymentTotalStroops: string;
+  summary: PlanReviewSummary;
+};
+
+export const PLAN_REVIEW_OUTCOME_CODES = {
+  ALLOWED: "allowed",
+  ENGINE_DENIED: PLAN_ERRORS.ENGINE_DENIED,
+} as const;
+
+export type PlanReviewOutcomeCode =
+  (typeof PLAN_REVIEW_OUTCOME_CODES)[keyof typeof PLAN_REVIEW_OUTCOME_CODES];
+
+export type PlanReviewItem = {
+  id: string;
+  name: string;
+  kind: AgentAction["kind"];
+  domain: string;
+  amountXLM: number;
+  tool?: string;
+  decision: DecisionType;
+  outcomeCode: PlanReviewOutcomeCode;
+};
+
+export type PlanReviewSummary = {
+  items: PlanReviewItem[];
+  allowedCount: number;
+  droppedCount: number;
+  allowedPaymentTotalXLM: string;
+  allowedPaymentTotalStroops: string;
 };
 
 export type PlanRevisionStep = {
@@ -180,7 +210,9 @@ export async function filterPlanAgainstLivePolicy(params: {
 
   const allowed: PlanFilterOutcome["allowed"] = [];
   const dropped: PlanFilterOutcome["dropped"] = [];
+  const ordered: PlanFilterItemResult[] = [];
   let allowedPaymentTotalXLM = 0;
+  let allowedPaymentTotalStroops = 0n;
 
   for (const item of items) {
     const usage = await getDailyUsage(userId);
@@ -189,12 +221,14 @@ export async function filterPlanAgainstLivePolicy(params: {
     const executable = decision.decision === "APPROVE" || decision.decision === "WARN";
 
     if (!executable) {
-      dropped.push({
+      const droppedResult = {
         status: "dropped",
         item,
         reason: denialReasonForDecision(decision.decision),
         decision: decision.decision,
-      });
+      } as const;
+      dropped.push(droppedResult);
+      ordered.push(droppedResult);
 
       logWarn("Agent plan item denied by live decision engine", {
         ...logContext,
@@ -209,6 +243,15 @@ export async function filterPlanAgainstLivePolicy(params: {
       continue;
     }
 
+    let paymentStroops: bigint | null = null;
+    if (isPaymentKind(item.action.kind)) {
+      const parsedAmount = parseXlmNumberToStroops(item.action.amountXLM);
+      if (!parsedAmount.ok) {
+        throw new Error(`Plan payment amount is not an exact stroop amount: ${item.action.amountXLM}`);
+      }
+      paymentStroops = parsedAmount.stroops;
+    }
+
     // The engine authorized this payment: persist its decision as an audit
     // entry (the decision id) and consume budget for payment-like actions.
     const decisionId = await persistEngineDecision({
@@ -217,17 +260,20 @@ export async function filterPlanAgainstLivePolicy(params: {
       decision,
     });
 
-    if (isPaymentKind(item.action.kind)) {
+    if (paymentStroops !== null) {
       allowedPaymentTotalXLM += item.action.amountXLM;
+      allowedPaymentTotalStroops += paymentStroops;
       await consumeUsage(userId, item.action.amountXLM);
     }
 
-    allowed.push({
+    const allowedResult = {
       status: "allowed",
       item,
       decisionId,
       decision: decision.decision,
-    });
+    } as const;
+    allowed.push(allowedResult);
+    ordered.push(allowedResult);
 
     logInfo("Agent plan item allowed by live decision engine", {
       ...logContext,
@@ -237,10 +283,44 @@ export async function filterPlanAgainstLivePolicy(params: {
     });
   }
 
+  const summary = buildPlanReviewSummary({
+    ordered,
+    allowedPaymentTotalStroops,
+  });
+
   return {
     allowed,
     dropped,
     allowedPaymentTotalXLM,
+    allowedPaymentTotalStroops: allowedPaymentTotalStroops.toString(),
+    summary,
+  };
+}
+
+export function buildPlanReviewSummary(params: {
+  ordered: PlanFilterItemResult[];
+  allowedPaymentTotalStroops: bigint;
+}): PlanReviewSummary {
+  const items = params.ordered.map((result): PlanReviewItem => ({
+    id: result.item.id,
+    name: result.item.action.name,
+    kind: result.item.action.kind,
+    domain: result.item.action.domain,
+    amountXLM: result.item.action.amountXLM,
+    ...(result.item.action.tool ? { tool: result.item.action.tool } : {}),
+    decision: result.decision,
+    outcomeCode:
+      result.status === "allowed"
+        ? PLAN_REVIEW_OUTCOME_CODES.ALLOWED
+        : PLAN_REVIEW_OUTCOME_CODES.ENGINE_DENIED,
+  }));
+
+  return {
+    items,
+    allowedCount: items.filter((item) => item.outcomeCode === PLAN_REVIEW_OUTCOME_CODES.ALLOWED).length,
+    droppedCount: items.filter((item) => item.outcomeCode === PLAN_REVIEW_OUTCOME_CODES.ENGINE_DENIED).length,
+    allowedPaymentTotalXLM: stroopsToXlmString(params.allowedPaymentTotalStroops),
+    allowedPaymentTotalStroops: params.allowedPaymentTotalStroops.toString(),
   };
 }
 

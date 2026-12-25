@@ -122,6 +122,10 @@ export const ALLOWED_METRIC_NAMES: ReadonlySet<string> = new Set<string>([
   "fortexa_request_duration_ms_p95",
   "fortexa_decision_outcomes_total",
   "fortexa_stellar_submit_results_total",
+  "fortexa_decisions_allowed_total",
+  "fortexa_decisions_denied_total",
+  "fortexa_rate_limit_rejections_total",
+  "fortexa_stellar_submit_failures_total",
   "fortexa_storage_operations_total",
   "fortexa_storage_operation_failures_total",
   "fortexa_storage_operation_duration_ms_bucket",
@@ -167,6 +171,50 @@ type MetricBucket = {
 
 const buckets = new Map<MetricKey, MetricBucket>();
 const MAX_DURATIONS = 500;
+
+export const RECENT_ERROR_WINDOW_MS = 60_000;
+export const RECENT_ERROR_BUCKET_MS = 1_000;
+export const MAX_RECENT_ERROR_SERIES = 200;
+
+export type ResponseClass = "2xx" | "3xx" | "4xx" | "5xx" | "other";
+
+type RecentBucket = { count: number; errors: number };
+type RecentSeries = {
+  route: string;
+  method: string;
+  responseClass: ResponseClass;
+  buckets: Map<number, RecentBucket>;
+};
+
+const recentSeries = new Map<string, RecentSeries>();
+
+export function responseClassForStatus(statusCode: number): ResponseClass {
+  if (statusCode >= 200 && statusCode < 300) return "2xx";
+  if (statusCode >= 300 && statusCode < 400) return "3xx";
+  if (statusCode >= 400 && statusCode < 500) return "4xx";
+  if (statusCode >= 500 && statusCode < 600) return "5xx";
+  return "other";
+}
+
+function millisFrom(value: unknown): number {
+  if (typeof value === "function") {
+    return millisFrom(value());
+  }
+  if (value instanceof Date) return value.getTime();
+  if (typeof value === "number") return value;
+  if (typeof value === "string") return new Date(value).getTime();
+  return Date.now();
+}
+
+function pruneRecentSeries(nowMs: number) {
+  const oldestBucket = Math.floor((nowMs - RECENT_ERROR_WINDOW_MS) / RECENT_ERROR_BUCKET_MS);
+  for (const [key, series] of recentSeries.entries()) {
+    for (const bucketStart of series.buckets.keys()) {
+      if (bucketStart <= oldestBucket) series.buckets.delete(bucketStart);
+    }
+    if (series.buckets.size === 0) recentSeries.delete(key);
+  }
+}
 
 const WALLET_PATTERN = /G[A-Z2-7]{55}/;
 const FREE_TEXT_PATTERN = /[\s\n\r\t"'`]/;
@@ -234,10 +282,33 @@ export function recordApiMetric(input: {
   method: string;
   statusCode: number;
   durationMs: number;
+  now?: () => number | Date | string;
 }) {
   const sanitizedRoute = normalizeRoute(input.route);
   const sanitizedMethod = normalizeMethod(input.method);
   const key = keyOf(sanitizedRoute, sanitizedMethod);
+  const nowMs = millisFrom(input.now ?? Date.now);
+  const bucketStart = Math.floor(nowMs / RECENT_ERROR_BUCKET_MS);
+  const responseClass = responseClassForStatus(input.statusCode);
+  const recentKey = `${sanitizedMethod}:${sanitizedRoute}:${responseClass}`;
+
+  pruneRecentSeries(nowMs);
+  if (!recentSeries.has(recentKey) && recentSeries.size >= MAX_RECENT_ERROR_SERIES) {
+    // Recent API/error series share the fixed route×method×class budget.
+  } else {
+    const series = recentSeries.get(recentKey) ?? {
+      route: sanitizedRoute,
+      method: sanitizedMethod,
+      responseClass,
+      buckets: new Map<number, RecentBucket>(),
+    };
+    const bucket = series.buckets.get(bucketStart) ?? { count: 0, errors: 0 };
+    bucket.count += 1;
+    if (input.statusCode >= 400) bucket.errors += 1;
+    series.buckets.set(bucketStart, bucket);
+    recentSeries.set(recentKey, series);
+  }
+
 
   // Cardinality guard: drop new series once MAX_CARDINALITY is reached
   if (!buckets.has(key) && buckets.size >= MAX_CARDINALITY) {
@@ -292,7 +363,28 @@ export function getOpsCounters(): OpsCounters {
 
 export type MetricsSnapshot = ReturnType<typeof getMetricsSnapshot>;
 
-export function getMetricsSnapshot() {
+export function getMetricsSnapshot(now?: number | Date | string | (() => number | Date | string)) {
+  const nowMs = millisFrom(now ?? Date.now);
+  pruneRecentSeries(nowMs);
+  const recent = Array.from(recentSeries.values()).map((series) => {
+    let count = 0;
+    let errors = 0;
+    for (const [bucketStart, bucket] of series.buckets) {
+      if (bucketStart >= Math.floor((nowMs - RECENT_ERROR_WINDOW_MS) / RECENT_ERROR_BUCKET_MS)) {
+        count += bucket.count;
+        errors += bucket.errors;
+      }
+    }
+    return {
+      route: series.route,
+      method: series.method,
+      responseClass: series.responseClass,
+      count,
+      errors,
+      errorRate: count > 0 ? errors / count : 0,
+      windowMs: RECENT_ERROR_WINDOW_MS,
+    };
+  });
   const byRoute = Array.from(buckets.values()).map((bucket) => {
     const avgDurationMs = bucket.totalCount > 0 ? bucket.totalDurationMs / bucket.totalCount : 0;
     const p95DurationMs = percentile(bucket.durationsMs, 95);
@@ -329,6 +421,7 @@ export function getMetricsSnapshot() {
     },
     counters: getOpsCounters(),
     routes: byRoute,
+    recent,
     storage: getStorageMetricsSnapshot(),
   };
 }
@@ -402,6 +495,16 @@ export function toPrometheusText() {
   lines.push("# TYPE fortexa_rate_limit_rejections_total counter");
   lines.push(`fortexa_rate_limit_rejections_total ${snapshot.counters.rateLimit}`);
 
+  lines.push("# HELP fortexa_stellar_submit_failures_total Total signed Stellar submissions that failed");
+  lines.push("# TYPE fortexa_stellar_submit_failures_total counter");
+  lines.push(`fortexa_stellar_submit_failures_total ${snapshot.counters.submitFailures}`);
+
+  push(renderHelpLine("fortexa_decision_outcomes_total", "Decision outcomes"));
+  push(renderTypeLine("fortexa_decision_outcomes_total", "counter"));
+  for (const [outcome, count] of decisionOutcomeCounts) {
+    push(renderMetricLine("fortexa_decision_outcomes_total", { outcome }, count));
+  }
+
   push(renderHelpLine("fortexa_stellar_submit_results_total", "Total Stellar submission attempts by result"));
   push(renderTypeLine("fortexa_stellar_submit_results_total", "counter"));
   for (const [result, count] of stellarSubmitResultCounts) {
@@ -415,34 +518,23 @@ export function toPrometheusText() {
   lines.push("# HELP fortexa_storage_operation_duration_ms_bucket Storage operation latency histogram");
   lines.push("# TYPE fortexa_storage_operation_duration_ms_bucket histogram");
 
-  const storage = snapshot.storage.stores;
-  for (const { store, operations } of storage) {
+  for (const { store, operations } of snapshot.storage.stores) {
     for (const operation of ["read", "write"] as const) {
       const aggregate = operations[operation];
       push(
-        renderMetricLine(
-          "fortexa_storage_operations_total",
-          { store, operation },
-          aggregate.sampleCount,
-        ),
-        renderMetricLine(
-          "fortexa_storage_operation_failures_total",
-          { store, operation },
-          aggregate.failureCount,
-        ),
+        renderMetricLine("fortexa_storage_operations_total", { store, operation }, aggregate.sampleCount),
+        renderMetricLine("fortexa_storage_operation_failures_total", { store, operation }, aggregate.failureCount),
       );
 
       let cumulativeCount = 0;
       aggregate.latencyBuckets.forEach((bucket, index) => {
         cumulativeCount += bucket.count;
         const limit = STORAGE_LATENCY_BUCKET_LIMITS_MS[index];
-        push(
-          renderMetricLine(
-            "fortexa_storage_operation_duration_ms_bucket",
-            { store, operation, le: limit === undefined ? "+Inf" : String(limit) },
-            cumulativeCount,
-          ),
-        );
+        push(renderMetricLine(
+          "fortexa_storage_operation_duration_ms_bucket",
+          { store, operation, le: limit === undefined ? "+Inf" : String(limit) },
+          cumulativeCount,
+        ));
       });
     }
   }
@@ -469,6 +561,7 @@ export function recordStellarSubmitResult(result: StellarSubmitResult) {
 
 export function resetMetrics() {
   buckets.clear();
+  recentSeries.clear();
   decisionOutcomeCounts.clear();
   stellarSubmitResultCounts.clear();
   rateLimitRejections = 0;

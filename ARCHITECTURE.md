@@ -100,6 +100,9 @@ flowchart TB
 - `src/app/api/policy/simulate/route.ts`: read-only pre-save check; compares current vs proposed policy decisions without persisting.
 - `src/lib/decision/engine.ts`: combines policy checks + risk findings into decision outcome.
 - `src/lib/decision/simulate.ts`: pure helper that evaluates demo scenarios + a recent-audit sample against current and proposed policy.
+- `src/lib/decision/replay.ts`: bounded, offline daily spending replay that evaluates an ordered action list against one policy and carries spend across isolated usage snapshots; never persists usage.
+- `src/lib/scenarios/minimize.ts`: deterministic, budget-bounded reduction of a scenario policy that preserves a target decision/trigger and validates every candidate before accepting it.
+- `scripts/minimize-scenario-policy.ts`: `npm run scenario:minimize` developer command that prints removed policy entries by original index and budget status.
 - `src/lib/policy/engine.ts`: deterministic policy rules (caps, tools, domains, hours, thresholds).
 - `src/lib/security/analyzer.ts`: heuristic risk findings + risk score.
 - `src/app/api/stellar/build-payment/route.ts`: builds unsigned TESTNET payment XDR.

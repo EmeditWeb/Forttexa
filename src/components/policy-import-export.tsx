@@ -17,6 +17,12 @@ import {
   type PolicyImportSection,
 } from "@/lib/policy/import-export";
 import { generatePolicyDiff, groupDiffChanges } from "@/lib/validation/diff";
+import {
+  buildPortableSettingsExport,
+  hasSensitiveField,
+  parsePortableSettingsExport,
+  type PortableSettingsExport,
+} from "@/lib/settings/save-safety";
 
 interface PolicyImportExportProps {
   currentPolicy: PolicyConfig | null;
@@ -30,7 +36,13 @@ type ImportState =
   | { status: "idle" }
   | { status: "validating"; content: string }
   | { status: "error"; error: string }
-  | { status: "diff_preview"; document: PolicyExport; activePolicy: PolicyConfig; jsonContent: string };
+  | { status: "diff_preview"; document: PolicyExport; activePolicy: PolicyConfig; jsonContent: string }
+  | {
+      status: "export_preview";
+      document: PortableSettingsExport;
+      excludedPaths: string[];
+      roundTripValid: boolean;
+    };
 
 export function PolicyImportExport({
   currentPolicy,
@@ -61,12 +73,31 @@ export function PolicyImportExport({
   async function exportPolicy() {
     try {
       const active = await loadActivePolicy();
-      const json = JSON.stringify(exportPolicyDocument(active.policy, active.version), null, 2);
+      const built = buildPortableSettingsExport(active.policy, active.version);
+      const roundTrip = parsePortableSettingsExport(built.document);
+      if (!roundTrip.ok) {
+        throw new Error(`Export round-trip validation failed: ${roundTrip.error}`);
+      }
+      setImportState({
+        status: "export_preview",
+        document: built.document,
+        excludedPaths: built.excludedPaths,
+        roundTripValid: true,
+      });
+    } catch (error) {
+      setImportState({ status: "error", error: error instanceof Error ? error.message : "Export failed." });
+    }
+  }
+
+  function downloadExport() {
+    if (importState.status !== "export_preview" || !importState.roundTripValid) return;
+    try {
+      const json = JSON.stringify(importState.document, null, 2);
       const blob = new Blob([json], { type: "application/json" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `policy-v${Date.now()}.json`;
+      a.download = `fortexa-settings-v${importState.document.settings.policyVersion}.json`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
@@ -106,6 +137,15 @@ export function PolicyImportExport({
           return;
         }
 
+        if (parsed && typeof parsed === "object" && "format" in parsed && parsed.format === "fortexa-settings-export") {
+          const portable = parsePortableSettingsExport(parsed);
+          if (!portable.ok) {
+            setImportState({ status: "error", error: portable.error });
+            return;
+          }
+          const { policy, policyVersion } = portable.document.settings;
+          parsed = { format: "fortexa-policy-export", active: true, version: policyVersion, policy };
+        }
         const result = parsePolicyImport(parsed);
         if (!result.ok) {
           setImportState({ status: "error", error: result.error });
@@ -200,7 +240,7 @@ export function PolicyImportExport({
             className="gap-2"
           >
             <Download className="h-4 w-4" />
-            Export Policy
+            Preview Settings Export
           </Button>
 
           <Button
@@ -267,6 +307,50 @@ export function PolicyImportExport({
           <Button onClick={cancelImport} variant="outline">
             Close
           </Button>
+        </CardContent>
+      </Card>
+    );
+  }
+
+  if (importState.status === "export_preview") {
+    return (
+      <Card className="border-emerald-500/40 bg-emerald-500/5">
+        <CardHeader>
+          <CardTitle>Settings Export Preview</CardTitle>
+          <CardDescription>
+            Review the portable file before download. Round-trip validation passed.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          {importState.excludedPaths.length > 0 ? (
+            <Alert>
+              <AlertTitle>Excluded paths</AlertTitle>
+              <AlertDescription>
+                <ul className="list-disc pl-5 text-xs">
+                  {importState.excludedPaths.map((path) => (
+                    <li key={path} className="font-mono">{path}</li>
+                  ))}
+                </ul>
+              </AlertDescription>
+            </Alert>
+          ) : (
+            <p className="text-xs text-[hsl(var(--muted-foreground))]">
+              No unsupported or sensitive fields were excluded.
+            </p>
+          )}
+          <pre
+            className="max-h-72 overflow-auto rounded bg-[hsl(var(--muted)/0.4)] p-3 text-xs"
+            aria-label="Settings export JSON preview"
+          >
+            {JSON.stringify(importState.document, null, 2)}
+          </pre>
+          <div className="flex gap-2">
+            <Button onClick={downloadExport} disabled={!importState.roundTripValid} className="gap-2">
+              <Download className="h-4 w-4" />
+              Download validated export
+            </Button>
+            <Button onClick={cancelImport} variant="outline">Cancel</Button>
+          </div>
         </CardContent>
       </Card>
     );

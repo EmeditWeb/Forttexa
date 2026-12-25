@@ -9,7 +9,12 @@ vi.hoisted(() => {
 });
 
 const { runWithDatabaseMock } = vi.hoisted(() => ({
-  runWithDatabaseMock: vi.fn(async () => ({ available: false as const })),
+  runWithDatabaseMock: vi.fn<
+    (
+      name: string,
+      action: (pool: never) => Promise<unknown>,
+    ) => Promise<{ available: false } | { available: true; value: unknown }>
+  >(async () => ({ available: false })),
 }));
 
 vi.mock("@/lib/storage/db", () => ({
@@ -20,10 +25,13 @@ vi.mock("@/lib/storage/db", () => ({
 import { computeEntryHash, GENESIS_HASH, verifyHashChain } from "@/lib/audit/hash-chain";
 import {
   appendAuditEntry,
+  countAuditEntriesWithStellarTxHash,
   getAuditExportSnapshot,
   listAuditEntries,
+  listAuditEntriesInWindow,
   listAuditExportPage,
 } from "@/lib/storage/audit-store";
+import { parseAuditWindow, summarizeDecisions } from "@/lib/audit/decision-summary";
 import {
   getStorageMetricsSnapshot,
   resetStorageMetrics,
@@ -72,10 +80,17 @@ describe("audit-store append serialization", () => {
     );
 
     const entries = await listAuditEntries(USER_ID);
-    const verification = verifyHashChain(entries);
+    const verification = verifyHashChain(
+      [...entries]
+        .sort((left, right) => left.timestamp.localeCompare(right.timestamp))
+        .map((entry) => ({
+        hash: entry.entryHash ?? "",
+        previousHash: entry.previousHash ?? GENESIS_HASH,
+        })),
+    );
 
     expect(entries).toHaveLength(12);
-    expect(verification).toMatchObject({ valid: true, checkedCount: 12 });
+    expect(verification).toBe(true);
     const ascending = [...entries].sort((left, right) => left.timestamp.localeCompare(right.timestamp));
     expect(ascending[0]?.previousHash).toBe(GENESIS_HASH);
     for (let index = 1; index < ascending.length; index++) {
@@ -96,22 +111,39 @@ describe("audit-store append serialization", () => {
     expect(page.map((entry) => entry.id)).toEqual(["middle"]);
   });
 
+  it("reads only one user's bounded UTC window in file and database modes", async () => {
+    const first = makeEntry("before", "2026-04-01T23:59:59.999Z");
+    const second = makeEntry("inside", "2026-04-02T00:00:00.000Z");
+    const other = makeEntry("other-user", "2026-04-02T12:00:00.000Z");
+    await appendAuditEntry(USER_ID, first);
+    await appendAuditEntry(USER_ID, second);
+    await appendAuditEntry("different-user", other);
+    const window = parseAuditWindow("2026-04-02", "2026-04-03")!;
+
+    const fileRows = await listAuditEntriesInWindow(USER_ID, window);
+    expect(fileRows.map((entry) => entry.id)).toEqual(["inside"]);
+    expect(summarizeDecisions(fileRows, window).find((row) => row.day === "2026-04-03" && row.kind === "api_payment")?.counts.APPROVE).toBe(0);
+
+    const query = vi.fn(async (_sql: string, values: unknown[]) => ({
+      rows: values[0] === USER_ID ? [{ payload: second }] : [],
+    }));
+    runWithDatabaseMock.mockImplementationOnce(async (_name, action) => ({
+      available: true as const,
+      value: await action({ query } as never),
+    }));
+    const dbRows = await listAuditEntriesInWindow(USER_ID, window);
+    expect(query).toHaveBeenCalledWith(
+      expect.stringContaining("WHERE user_id = $1 AND timestamp >= $2::timestamptz AND timestamp < $3::timestamptz"),
+      [USER_ID, window.start, window.endExclusive],
+    );
+    expect(summarizeDecisions(dbRows, window)).toEqual(summarizeDecisions(fileRows, window));
+  });
+
   it("keeps equal-timestamp export pages in stable insertion order", async () => {
     const sameTimestamp = "2026-01-02T00:00:00.000Z";
-    await fs.mkdir(process.env.FORTEXA_STORE_DIR!, { recursive: true });
-    await fs.writeFile(
-      storePath,
-      JSON.stringify({
-        auditByUser: {
-          [USER_ID]: [
-            makeEntry("first-equal", sameTimestamp),
-            makeEntry("second-equal", sameTimestamp),
-            makeEntry("third-equal", sameTimestamp),
-          ],
-        },
-        usageByUser: {},
-      }),
-    );
+    await appendAuditEntry(USER_ID, makeEntry("first-equal", sameTimestamp));
+    await appendAuditEntry(USER_ID, makeEntry("second-equal", sameTimestamp));
+    await appendAuditEntry(USER_ID, makeEntry("third-equal", sameTimestamp));
 
     const snapshot = await getAuditExportSnapshot(USER_ID);
     const first = await listAuditExportPage(USER_ID, undefined, 0, snapshot.upperBound, 2);
@@ -133,13 +165,7 @@ describe("audit-store append serialization", () => {
     const snapshot = await getAuditExportSnapshot(USER_ID);
     await appendAuditEntry(USER_ID, makeEntry("concurrent-later"));
 
-    const page = await listAuditExportPage(
-      USER_ID,
-      undefined,
-      0,
-      snapshot.upperBound,
-      10,
-    );
+    const page = await listAuditExportPage(USER_ID, undefined, 0, snapshot.upperBound, 10);
 
     expect(snapshot.totalRows).toBe(2);
     expect(page.map(({ entry }) => entry.id)).toEqual(["snapshot-first", "snapshot-second"]);
@@ -154,6 +180,42 @@ describe("audit-store append serialization", () => {
     expect(auditMetrics.operations.read.sampleCount).toBe(1);
     expect(auditMetrics.operations.read.failureCount).toBe(0);
     expect(auditMetrics.operations.write.latencyBuckets.reduce((sum, bucket) => sum + bucket.count, 0)).toBe(1);
+  });
+
+  it("counts submitted rows in the file store, including repeated transaction hashes", async () => {
+    const submitted = ["unique-hash", "", "same-hash", "same-hash"];
+    const entries = submitted.map((stellarTxHash, index) => ({
+      ...makeEntry(`submitted-${index}`),
+      stellarTxHash,
+    }));
+    await fs.mkdir(process.env.FORTEXA_STORE_DIR!, { recursive: true });
+    await fs.writeFile(
+      storePath,
+      JSON.stringify({
+        auditByUser: { operator: entries.slice(0, 3), viewer: entries.slice(3) },
+        usageByUser: {},
+      }),
+      "utf8",
+    );
+
+    expect(await countAuditEntriesWithStellarTxHash()).toBe(3);
+  });
+
+  it("uses a database aggregate instead of selecting audit payloads", async () => {
+    const query = vi.fn(async (sql: string) => ({
+      rows: [{ count: sql.includes("COUNT(*)") ? "3" : "0" }],
+    }));
+    const pool = { query };
+    runWithDatabaseMock.mockImplementationOnce(async (_name, action) => ({
+      available: true as const,
+      value: await action(pool as never),
+    }));
+
+    expect(await countAuditEntriesWithStellarTxHash()).toBe(3);
+    expect(query).toHaveBeenCalledOnce();
+    expect(query.mock.calls[0]?.[0]).toContain("COUNT(*)");
+    expect(query.mock.calls[0]?.[0]).toContain("payload ->> 'stellarTxHash'");
+    expect(query.mock.calls[0]?.[0]).not.toContain("SELECT payload");
   });
 
   it("bounds database reads with SQL limit and offset", async () => {
@@ -181,7 +243,14 @@ describe("audit-store append serialization", () => {
     renameSpy.mockRestore();
     const entries = await listAuditEntries(USER_ID);
     expect(entries).toHaveLength(1);
-    expect(verifyHashChain(entries)).toMatchObject({ valid: true, checkedCount: 1 });
+    expect(
+      verifyHashChain(
+        entries.map((entry) => ({
+          hash: entry.entryHash ?? "",
+          previousHash: entry.previousHash ?? GENESIS_HASH,
+        })),
+      ),
+    ).toBe(true);
     expect(getStorageMetricsSnapshot().stores[0]!.operations.write.failureCount).toBe(1);
   });
 

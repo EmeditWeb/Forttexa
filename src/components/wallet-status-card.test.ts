@@ -14,7 +14,9 @@ import {
   PublicKeyField,
   WalletActionsPanel,
   copyTextToClipboard,
+  walletBalanceErrorCategory,
 } from "@/components/wallet-status-card";
+import { HorizonErrorCategory } from "@/lib/utils/horizonErrors";
 import { resolveWalletCardState } from "@/lib/auth/session-wallet";
 
 const SESSION_WALLET = "GBRPYHIL2CI3FNQ4BXLFMNDLFJUNPU2HY3ZMFSHONUCEOASW7QC7OX2H";
@@ -163,6 +165,17 @@ describe("copyTextToClipboard", () => {
 
   it("reports failure when the Clipboard API is unavailable", async () => {
     await expect(copyTextToClipboard(SESSION_WALLET, undefined)).resolves.toBe("failed");
+  });
+});
+
+describe("walletBalanceErrorCategory", () => {
+  it("prefers a tagged Horizon category and classifies plain errors by status", () => {
+    expect(walletBalanceErrorCategory({ horizonCategory: HorizonErrorCategory.RATE_LIMITED })).toBe(
+      HorizonErrorCategory.RATE_LIMITED,
+    );
+    expect(walletBalanceErrorCategory(Object.assign(new Error("Too Many Requests"), { status: 429 }))).toBe(
+      HorizonErrorCategory.RATE_LIMITED,
+    );
   });
 });
 

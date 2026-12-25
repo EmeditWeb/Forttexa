@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { evaluateDecision } from "@/lib/decision/engine";
 import { defaultPolicyConfig } from "@/lib/policy/engine";
 import {
+  buildScenarioCoverageMatrix,
   evaluateScenarioCatalog,
   validateScenarioPack,
   type ScenarioEvaluation,
@@ -267,5 +268,42 @@ describe("scenario pack drift guard", () => {
         process.env.FORTEXA_BLOCKLIST_URL = originalBlocklistUrl;
       }
     }
+  });
+
+  it("reports duplicate case ids and builds empty coverage cells", async () => {
+    const duplicate = [
+      demoScenarios[0]!,
+      { ...demoScenarios[0]! },
+    ];
+    const issues = validateScenarioPack({ scenarios: duplicate });
+    expect(issues.some((issue) => issue.kind === "duplicate-case-id")).toBe(true);
+
+    const matrix = await buildScenarioCoverageMatrix({
+      policy: noTimePolicy,
+      policyVersion: 7,
+      usage: deterministicUsage,
+      scenarios: [demoScenarios[0]!],
+    });
+    expect(matrix.policyVersion).toBe(7);
+    expect(matrix.cells.length).toBeGreaterThan(0);
+    expect(matrix.cells.some((cell) => cell.cases.length === 0)).toBe(true);
+  });
+
+  it("changes coverage when the policy snapshot changes", async () => {
+    const baseline = await buildScenarioCoverageMatrix({
+      policy: noTimePolicy,
+      policyVersion: 1,
+      usage: deterministicUsage,
+      scenarios: [demoScenarios.find((scenario) => scenario.id === "manual-approval-needed")!],
+    });
+    const changedPolicy = { ...noTimePolicy, perTxCapXLM: 1_000 };
+    const changed = await buildScenarioCoverageMatrix({
+      policy: changedPolicy,
+      policyVersion: 2,
+      usage: deterministicUsage,
+      scenarios: [demoScenarios.find((scenario) => scenario.id === "manual-approval-needed")!],
+    });
+    expect(changed.policyVersion).toBe(2);
+    expect(changed.cells).not.toEqual(baseline.cells);
   });
 });

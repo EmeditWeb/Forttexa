@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 
 import {
   MAX_AUDIT_SAMPLE_SIZE,
+  beginSimulationRequest,
+  isSimulationRequestCurrent,
   auditSampleCases,
   scenarioCases,
   simulatePolicyChange,
@@ -96,6 +98,22 @@ describe("simulatePolicyChange", () => {
     expect(JSON.stringify(currentPolicy)).toBe(currentSnapshot);
     expect(JSON.stringify(proposedPolicy)).toBe(proposedSnapshot);
     expect(JSON.stringify(defaultDailyUsage)).toBe(usageSnapshot);
+  });
+});
+
+describe("simulation request lifecycle", () => {
+  it("accepts only the latest request for the submitted draft", () => {
+    const pending = beginSimulationRequest(7, "draft-a");
+
+    expect(isSimulationRequestCurrent(pending, 7, "draft-a")).toBe(true);
+    expect(isSimulationRequestCurrent(pending, 6, "draft-a")).toBe(false);
+    expect(isSimulationRequestCurrent(pending, 7, "draft-b")).toBe(false);
+  });
+
+  it("rejects a delayed response after the live draft changes", () => {
+    const pending = beginSimulationRequest(1, "draft-a");
+
+    expect(isSimulationRequestCurrent(pending, 1, "draft-b")).toBe(false);
   });
 });
 

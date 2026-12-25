@@ -105,6 +105,8 @@ vi.mock("react", async () => {
 });
 
 import { DecisionConsole } from "./decision-console";
+import { AllowanceEstimatePanel } from "./allowance-estimate-panel";
+import { demoScenarios } from "@/lib/scenarios/seed";
 
 const DESTINATION = "GBXFXNDLV4LSWA4VB7YIL5GBD7BVNR22SGBTDKMO2SBZZHDXSKZYCP7L";
 const UNSIGNED_XDR = "AAAAunsigned-envelope";
@@ -198,6 +200,8 @@ function renderExecutableStep() {
   states[QUOTE_EXPIRES_AT] = new Date(Date.now() + 60_000).toISOString();
   states[UNSIGNED_XDR_SLOT] = UNSIGNED_XDR;
   states[SIGNED_XDR_SLOT] = UNSIGNED_XDR;
+  refs[0] = { current: false };
+  refs[1] = { current: false };
   return renderConsole();
 }
 
@@ -359,5 +363,98 @@ describe("DecisionConsole wallet signing", () => {
     (retry!.props!.onClick as () => void)();
     await flush();
     expect(freighter.signTransaction).toHaveBeenCalledTimes(2);
+  });
+});
+
+const SELECTED_SCENARIO_SLOT = 2;
+
+function findByType(node: unknown, type: unknown): Tree | undefined {
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const hit = findByType(child, type);
+      if (hit) return hit;
+    }
+    return undefined;
+  }
+  if (node && typeof node === "object" && "props" in (node as Tree)) {
+    if ((node as { type?: unknown }).type === type) return node as Tree;
+    return findByType((node as Tree).props?.children, type);
+  }
+  return undefined;
+}
+
+describe("DecisionConsole allowance estimate", () => {
+  const first = demoScenarios[0]!;
+  const other = demoScenarios.find((s) => s.action.amountXLM !== first.action.amountXLM)!;
+
+  it("estimates the selected action's amount before any decision", () => {
+    renderConsole();
+    const panel = findByType(renderConsole(), AllowanceEstimatePanel);
+    expect(panel?.props?.amount).toBe(String(first.action.amountXLM));
+  });
+
+  it("follows the selected action when it changes", () => {
+    renderConsole();
+    states[SELECTED_SCENARIO_SLOT] = other.id;
+    const panel = findByType(renderConsole(), AllowanceEstimatePanel);
+    expect(panel?.props?.amount).toBe(String(other.action.amountXLM));
+  });
+
+  it("is shown on the evaluate step while no decision has been recorded", () => {
+    renderConsole();
+    states[STEP] = 2;
+    expect(findByType(renderConsole(), AllowanceEstimatePanel)).toBeDefined();
+  });
+
+  it("is not shown once a decision exists, because that decision has already used the allowance", () => {
+    renderConsole();
+    states[DECISION_DATA] = { result: { decision: "BLOCK" }, auditEntry: { id: "a" }, usage: { spentXLM: 0, toolCalls: 1 } };
+    states[STEP] = 2;
+    expect(findByType(renderConsole(), AllowanceEstimatePanel)).toBeUndefined();
+  });
+
+  it("is not shown on the execute step", () => {
+    expect(findByType(renderExecutableStep(), AllowanceEstimatePanel)).toBeUndefined();
+  });
+
+  it("does not take part in evaluation: running it calls only the decision route", async () => {
+    fetchMock.mockResolvedValue({ ok: true, json: async () => ({ result: { decision: "ALLOW" }, auditEntry: { id: "audit-1" } }) });
+    renderConsole();
+    states[STEP] = 2;
+    const click = findClickable(renderConsole(), "Run evaluation")!.props!.onClick as () => Promise<void>;
+    await click();
+    expect(fetchMock.mock.calls.map((c) => c[0])).toEqual(["/api/decision"]);
+  });
+});
+
+describe("DecisionConsole quote expiry and single submit", () => {
+  it("discards a signature when the quote is already expired", async () => {
+    renderExecutableStep();
+    states[QUOTE_EXPIRES_AT] = new Date(Date.now() - 1000).toISOString();
+    renderConsole();
+
+    freighter.signTransaction.mockResolvedValue({ signedTxXdr: "AAAA-signed-envelope", signerAddress: "" });
+    const signButton = findClickable(renderConsole(), "Sign & submit");
+    (signButton!.props!.onClick as () => void)();
+    await flush();
+
+    expect(freighter.signTransaction).not.toHaveBeenCalled();
+    expect(states[SIGNED_XDR_SLOT]).not.toBe("AAAA-signed-envelope");
+  });
+
+  it("submits a signed quote only once even when submit is retried", async () => {
+    renderExecutableStep();
+    states[SIGNED_XDR_SLOT] = "AAAA-signed-envelope";
+    renderConsole();
+
+    const firstButton = findClickable(renderConsole(), "Sign & submit");
+    (firstButton!.props!.onClick as () => void)();
+    await flush();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    const secondButton = findClickable(renderConsole(), "Sign & submit");
+    (secondButton!.props!.onClick as () => void)();
+    await flush();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

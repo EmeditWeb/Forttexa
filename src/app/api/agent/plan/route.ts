@@ -74,6 +74,7 @@ export async function POST(request: NextRequest) {
           ok: false,
           error: message,
           code: reason,
+          summary: outcome.summary,
         },
         { status: 422, headers: { ...rateLimitHeaders(rate), ...securityHeadersForRequest(request) } }
       );
@@ -89,6 +90,7 @@ export async function POST(request: NextRequest) {
         decisionId,
         decision,
         provider: "groq",
+        summary: outcome.summary,
       },
       { headers: { ...rateLimitHeaders(rate), ...securityHeadersForRequest(request) } }
     );

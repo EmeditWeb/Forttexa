@@ -99,6 +99,50 @@ describe("filterPlanAgainstLivePolicy", () => {
     expect(mockedConsumeUsage).not.toHaveBeenCalled();
   });
 
+  it("projects ordered safe summary fields with an exact payment total", async () => {
+    mockedEvaluateDecision
+      .mockResolvedValueOnce({
+        decision: "APPROVE",
+        explanation: "ok",
+        triggeredPolicies: [],
+        riskScore: 10,
+        riskFindings: [],
+        requiresManualApproval: false,
+      })
+      .mockResolvedValueOnce({
+        decision: "BLOCK",
+        explanation: "blocked",
+        triggeredPolicies: [],
+        riskScore: 90,
+        riskFindings: [],
+        requiresManualApproval: false,
+      });
+
+    const second = buildPlanItem({ id: "act-002", name: "Blocked fetch", amountXLM: 0.2 });
+    second.id = "plan-item-2";
+    const outcome = await filterPlanAgainstLivePolicy({
+      items: [buildPlanItem({ amountXLM: 0.1 }), second],
+      userId: "user-1",
+    });
+
+    expect(outcome.allowedPaymentTotalStroops).toBe("1000000");
+    expect(outcome.summary.allowedPaymentTotalXLM).toBe("0.1000000");
+    expect(outcome.summary.allowedPaymentTotalStroops).toBe("1000000");
+    expect(outcome.summary.items.map((item) => item.outcomeCode)).toEqual([
+      "allowed",
+      PLAN_ERRORS.ENGINE_DENIED,
+    ]);
+    expect(outcome.summary.items[0]).toMatchObject({
+      id: "plan-item-1",
+      name: "Research data fetch",
+      domain: "api.safe-research.ai",
+      amountXLM: 0.1,
+      decision: "APPROVE",
+    });
+    expect(outcome.summary.items[0]).not.toHaveProperty("target");
+    expect(outcome.summary.items[0]).not.toHaveProperty("metadata");
+  });
+
   it("drops an item the engine gates behind manual approval without storing an allow", async () => {
     mockedEvaluateDecision.mockResolvedValueOnce({
       decision: "REQUIRE_APPROVAL",

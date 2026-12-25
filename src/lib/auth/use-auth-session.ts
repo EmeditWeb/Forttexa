@@ -17,6 +17,7 @@ type SessionPayload = {
 export function useAuthSession() {
   const [loading, setLoading] = useState(true);
   const [authenticated, setAuthenticated] = useState(false);
+  const [userId, setUserId] = useState<string | null>(null);
   const [email, setEmail] = useState<string | null>(null);
   const [role, setRole] = useState<"operator" | "viewer" | null>(null);
   const [wallet, setWallet] = useState<string | null>(null);
@@ -30,6 +31,7 @@ export function useAuthSession() {
 
       if (payload.authenticated && payload.user?.role) {
         setAuthenticated(true);
+        setUserId(payload.user.userId ?? null);
         setEmail(payload.user.email ?? null);
         setRole(payload.user.role);
         setWallet(parseWalletKeyFromSessionUser(payload.user));
@@ -43,11 +45,13 @@ export function useAuthSession() {
       }
 
       setAuthenticated(false);
+      setUserId(null);
       setEmail(null);
       setRole(null);
       setWallet(null);
     } catch {
       setAuthenticated(false);
+      setUserId(null);
       setEmail(null);
       setRole(null);
       setWallet(null);
@@ -64,6 +68,7 @@ export function useAuthSession() {
   return {
     loading,
     authenticated,
+    userId,
     email,
     role,
     wallet,

@@ -75,12 +75,14 @@ describe("useAuthSession refresh", () => {
     await renderSession().refresh();
     const authenticated = renderSession();
     expect(authenticated.authenticated).toBe(true);
+    expect(authenticated.userId).toBe("operator-1");
     expect(authenticated.role).toBe("operator");
     expect(authenticated.wallet).toBe(WALLET);
 
     await authenticated.refresh();
     const signedOut = renderSession();
     expect(signedOut.authenticated).toBe(false);
+    expect(signedOut.userId).toBeNull();
     expect(signedOut.email).toBeNull();
     expect(signedOut.role).toBeNull();
     expect(signedOut.wallet).toBeNull();

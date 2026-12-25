@@ -1,0 +1,18 @@
+{
+  "cases": [
+    {
+      "id": "fixture-malformed",
+      "title": "Malformed fixture action",
+      "description": "The action kind is outside the supported schema.",
+      "action": {
+        "id": "fixture-malformed-action",
+        "name": "Malformed fixture",
+        "kind": "unknown_kind",
+        "target": "fixture",
+        "domain": "example.com",
+        "amountXLM": 1
+      },
+      "expectedDecision": "APPROVE"
+    }
+  ]
+}

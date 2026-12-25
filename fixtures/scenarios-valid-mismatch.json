@@ -1,0 +1,34 @@
+{
+  "cases": [
+    {
+      "id": "fixture-match",
+      "title": "Fixture matching action",
+      "description": "A safe action that matches the deterministic engine.",
+      "action": {
+        "id": "fixture-match-action",
+        "name": "Safe fixture payment",
+        "kind": "api_payment",
+        "target": "research-pro:fixture",
+        "domain": "api.safe-research.ai",
+        "amountXLM": 18,
+        "tool": "research-pro"
+      },
+      "expectedDecision": "APPROVE"
+    },
+    {
+      "id": "fixture-wrong",
+      "title": "Fixture wrong expectation",
+      "description": "A blocked action with an intentionally wrong expectation.",
+      "action": {
+        "id": "fixture-wrong-action",
+        "name": "Blocked fixture payment",
+        "kind": "endpoint_call",
+        "target": "wallet-drainer.evil/fixture",
+        "domain": "wallet-drainer.evil",
+        "amountXLM": 12,
+        "tool": "research-pro"
+      },
+      "expectedDecision": "APPROVE"
+    }
+  ]
+}

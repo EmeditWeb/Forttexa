@@ -177,6 +177,11 @@ describe("POST /api/agent/plan", () => {
       decisionId: string;
       decision: string;
       provider: string;
+      summary: {
+        allowedCount: number;
+        droppedCount: number;
+        allowedPaymentTotalXLM: string;
+      };
     };
 
     expect(payload.ok).toBe(true);
@@ -184,6 +189,9 @@ describe("POST /api/agent/plan", () => {
     expect(typeof payload.decisionId).toBe("string");
     expect(payload.decision).toBe("APPROVE");
     expect(payload.provider).toBe("groq");
+    expect(payload.summary.allowedCount).toBe(1);
+    expect(payload.summary.droppedCount).toBe(0);
+    expect(payload.summary.allowedPaymentTotalXLM).toBe("20.0000000");
 
     // The engine decision was stored as audit evidence.
     expect(mockedAppendAuditEntry).toHaveBeenCalledTimes(1);
@@ -199,10 +207,17 @@ describe("POST /api/agent/plan", () => {
     expect(response.headers.get("x-content-type-options")).toBe("nosniff");
     expect(response.headers.get("referrer-policy")).toBe("no-referrer");
 
-    const payload = (await response.json()) as { ok: boolean; code: string; error: string };
+    const payload = (await response.json()) as {
+      ok: boolean;
+      code: string;
+      error: string;
+      summary: { allowedCount: number; droppedCount: number };
+    };
     expect(payload.ok).toBe(false);
     expect(payload.code).toBe(PLAN_ERRORS.ENGINE_DENIED);
     expect(payload.error).toBe(PLAN_ERROR_MESSAGES[PLAN_ERRORS.ENGINE_DENIED]);
+    expect(payload.summary.allowedCount).toBe(0);
+    expect(payload.summary.droppedCount).toBe(1);
   });
 
   it("never stores a denied plan as an allow and consumes no usage", async () => {

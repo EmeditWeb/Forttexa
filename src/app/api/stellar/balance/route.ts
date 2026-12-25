@@ -6,6 +6,11 @@ import { checkBlocklist } from "@/lib/security/blocklist";
 import { securityHeadersForRequest } from "@/lib/security/headers";
 import { getNativeBalance } from "@/lib/stellar/client";
 import { resolveStellarNetworkConfig } from "@/lib/stellar/network-config";
+import {
+  HorizonErrorCategory,
+  getHorizonRecoveryPlan,
+  normalizeHorizonFailure,
+} from "@/lib/utils/horizonErrors";
 import { getUserWallet, upsertUserWallet } from "@/lib/storage/user-wallet-store";
 
 export async function GET(request: NextRequest) {
@@ -84,6 +89,26 @@ export async function GET(request: NextRequest) {
       balance,
     }, { headers: securityHeadersForRequest(request) });
   } catch (error) {
+    const failureStatus =
+      error && typeof error === "object"
+        ? ((error as { status?: number; response?: { status?: number } }).status ??
+          (error as { response?: { status?: number } }).response?.status)
+        : undefined;
+    const category = normalizeHorizonFailure({
+      message: error instanceof Error ? error.message : undefined,
+      status: failureStatus,
+    });
+    const plan = getHorizonRecoveryPlan(category);
+    const status =
+      category === HorizonErrorCategory.RATE_LIMITED
+        ? 429
+        : category === HorizonErrorCategory.ACCOUNT_NOT_FOUND
+          ? 404
+          : 200;
+    const headers = securityHeadersForRequest(request);
+    if (category === HorizonErrorCategory.RATE_LIMITED && plan.retryAfterSeconds) {
+      headers["Retry-After"] = String(plan.retryAfterSeconds);
+    }
     return NextResponse.json(
       {
         configured: true,
@@ -93,8 +118,11 @@ export async function GET(request: NextRequest) {
         network,
         publicKey,
         error: error instanceof Error ? error.message : "Failed to load balance.",
+        errorCategory: category,
+        retryable: plan.retryEligible,
+        ...(plan.retryAfterSeconds ? { retryAfterSeconds: plan.retryAfterSeconds } : {}),
       },
-      { status: 200, headers: securityHeadersForRequest(request) }
+      { status, headers }
     );
   }
 }

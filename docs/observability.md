@@ -16,11 +16,50 @@ Fortexa exposes lightweight, Prometheus-compatible metrics for every API route. 
 
 The `/ops` page in the app renders the same snapshot for human operators.
 
+### Recent route errors
+
+The JSON snapshot also includes `recent`, a 60-second window divided into one-second buckets. Series are normalized by route, method and HTTP response class (`2xx`, `3xx`, `4xx`, `5xx`, or `other`) and are capped at 200 series.
+
+Reproducible example (injectable clock):
+
+```ts
+recordApiMetric({ route: "/api/decision", method: "POST", statusCode: 200, durationMs: 10, now: () => 1_000 });
+recordApiMetric({ route: "/api/decision", method: "POST", statusCode: 500, durationMs: 20, now: () => 1_100 });
+getMetricsSnapshot(() => 1_100).recent;
+// [{ route: "/api/decision", method: "POST", responseClass: "2xx", count: 1, errors: 0, errorRate: 0, windowMs: 60000 },
+//  { route: "/api/decision", method: "POST", responseClass: "5xx", count: 1, errors: 1, errorRate: 1, windowMs: 60000 }]
+```
+
+Expired series are removed. When the window is empty, the dashboard shows a no-traffic message.
+
 ### Auth
 
 Both `/api/metrics` variants require an **operator** session. Fortexa uses an HMAC-signed cookie named `fortexa_session`, set when a wallet signs in via `POST /api/auth/login`.
 
 For local development (when `FORTEXA_OPERATOR_WALLETS` is unset), any valid-format Stellar public key resolves to the operator role. In production, set `FORTEXA_OPERATOR_WALLETS` to the comma-separated list of operator wallet keys.
+
+### Unresolved submit leases
+
+`GET /api/ops/submit-leases` (operator session) aggregates in-flight submission idempotency leases into three counts:
+
+| Field | Meaning |
+| --- | --- |
+| `active` | In-flight claim whose lease is still live |
+| `expired` | In-flight claim whose lease lapsed, so the submitter never settled |
+| `unknownExpiry` | In-flight claim with no usable lease timestamp |
+
+One reference timestamp classifies every row and is returned as `collectedAt`, so the three buckets always describe the same instant. The endpoint is read-only: it never claims a key, runs cleanup, or rewrites a stored record, and it counts across both storage paths (Postgres and the JSON file store). The body contains only the counts and `collectedAt`; idempotency keys, request hashes, stored results, and individual lease rows never leave the server.
+
+    curl -s --cookie "fortexa_session=$SESSION" \
+      http://localhost:3000/api/ops/submit-leases
+
+Expected output:
+
+```json
+{ "active": 2, "expired": 1, "unknownExpiry": 0, "collectedAt": "2026-06-01T12:00:00.000Z" }
+```
+
+The `/ops` dashboard renders the same numbers in a refreshable panel with loading and unavailable states.
 
 ---
 

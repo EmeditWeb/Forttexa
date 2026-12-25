@@ -6,6 +6,19 @@ import type {
   DecisionType,
   PolicyConfig,
 } from "@/lib/types/domain";
+import {
+  buildSelectiveRestoreDraft,
+  changedSelectiveRestoreLists,
+  SELECTIVE_RESTORE_LIST_FIELDS,
+  type SelectiveRestoreListField,
+} from "@/lib/validation/selective-restore";
+
+export {
+  buildSelectiveRestoreDraft,
+  changedSelectiveRestoreLists,
+  SELECTIVE_RESTORE_LIST_FIELDS,
+  type SelectiveRestoreListField,
+};
 
 export type DiffChangeType = "added" | "removed" | "modified" | "unchanged";
 
@@ -391,4 +404,65 @@ export async function diffDecisionImpact(params: {
     hasDecisionChange: flippedIds.length > 0,
     status: flippedIds.length > 0 ? "decision change" : "no decision change",
   };
+}
+
+// ── Selective restore preview (issue #96) ────────────────────────────────────
+
+export interface SelectiveRestorePreview {
+  targetVersion: number;
+  baselineVersion: number | null;
+  selectedLists: SelectiveRestoreListField[];
+  changedLists: SelectiveRestoreListField[];
+  draft: PolicyConfig;
+  diff: PolicyDiff;
+  hasChanges: boolean;
+}
+
+/**
+ * Builds the candidate draft and exact rule diff for a selective restore from
+ * one historical version onto the current baseline. Pure and read-only.
+ */
+export function previewSelectiveRestore(params: {
+  basePolicy: PolicyConfig;
+  baseVersion: number | null;
+  historicalPolicy: PolicyConfig;
+  targetVersion: number;
+  selectedLists: readonly SelectiveRestoreListField[];
+}): SelectiveRestorePreview {
+  const {
+    basePolicy,
+    baseVersion,
+    historicalPolicy,
+    targetVersion,
+    selectedLists,
+  } = params;
+
+  const selected = SELECTIVE_RESTORE_LIST_FIELDS.filter((field) =>
+    selectedLists.includes(field),
+  );
+  const changedLists = changedSelectiveRestoreLists(basePolicy, historicalPolicy);
+  const draft = buildSelectiveRestoreDraft({
+    basePolicy,
+    historicalPolicy,
+    selectedLists: selected,
+  });
+  const diff = generatePolicyDiff(basePolicy, draft);
+
+  return {
+    targetVersion,
+    baselineVersion: baseVersion,
+    selectedLists: selected,
+    changedLists,
+    draft,
+    diff,
+    hasChanges: diff.hasChanges,
+  };
+}
+
+/** True only while the preview was built from the still-current baseline. */
+export function isSelectiveRestorePreviewCurrent(
+  preview: SelectiveRestorePreview | null,
+  currentVersion: number | null,
+): boolean {
+  return preview !== null && preview.baselineVersion === currentVersion;
 }

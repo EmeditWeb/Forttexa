@@ -4,7 +4,7 @@ import { ActivityTimeline } from "@/components/activity-timeline";
 import { OpsDashboard } from "@/components/ops-dashboard";
 import { PolicyEditor } from "@/components/policy-editor";
 import { ScenariosCatalog } from "@/components/scenarios-catalog";
-import { evaluateScenarioCatalog } from "@/lib/scenarios/evaluate";
+import { evaluateAvailableScenarios } from "@/lib/scenarios/evaluate";
 import { TabNav, type TabItem } from "@/components/ui/tab-nav";
 import { WalletStatusCard } from "@/components/wallet-status-card";
 import { AUTH_COOKIE_KEY, verifySessionToken } from "@/lib/auth/session";
@@ -33,7 +33,7 @@ export default async function SettingsPage({
   const userId = session?.userId;
   const entries = userId ? await listAuditEntries(userId) : [];
   const scenarioEvaluations =
-    activeTab === "scenarios" ? await evaluateScenarioCatalog() : [];
+    activeTab === "scenarios" ? await evaluateAvailableScenarios() : [];
 
   // Ops dashboard loader: read the in-process metrics snapshot directly so the
   // screen renders the same counters the `/api/metrics` scrape exports.
@@ -79,7 +79,7 @@ export default async function SettingsPage({
           </div>
         </div>
       ) : null}
-      {activeTab === "scenarios" ? <ScenariosCatalog /> : null}
+      {activeTab === "scenarios" ? <ScenariosCatalog evaluations={scenarioEvaluations} /> : null}
       {activeTab === "ops" && opsMetricsSnapshot ? (
         <OpsDashboard initialMetrics={opsMetricsSnapshot} />
       ) : null}

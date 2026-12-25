@@ -205,9 +205,9 @@ describe("OpsDashboard metrics snapshot counters", () => {
 
     const markup = renderDashboard(getMetricsSnapshot());
 
-    // The signed-tx card is still labelled as coming from the audit export, but
+    // The signed-tx card is still labelled as coming from the audit count, but
     // none of the four counters can be attributed to it.
-    expect(markup).toContain("From audit export");
+    expect(markup).toContain("From operator audit count query — unavailable");
     expect(readCounter(markup, "allow")).toBe("1");
     expect(readCounter(markup, "submit-failures")).toBe("1");
     expect(fetchSpy).not.toHaveBeenCalled();

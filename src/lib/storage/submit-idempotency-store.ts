@@ -501,6 +501,122 @@ export async function getAllIdempotencyRecords(): Promise<SubmitIdempotencyRecor
   return Object.values(store.records);
 }
 
+export type InFlightLeaseCounts = {
+  /** In-flight claims whose lease is still live at the reference time. */
+  active: number;
+  /** In-flight claims whose lease lapsed at or before the reference time. */
+  expired: number;
+  /** In-flight claims with no lease timestamp, or one that cannot be parsed. */
+  unknownExpiry: number;
+};
+
+const EMPTY_LEASE_COUNTS: InFlightLeaseCounts = {
+  active: 0,
+  expired: 0,
+  unknownExpiry: 0,
+};
+
+type LeaseClassificationRecord = Pick<SubmitIdempotencyRecord, "state" | "leaseExpiresAt">;
+
+/**
+ * Buckets in-flight claims against one caller-supplied reference time. Settled
+ * rows are ignored: they hold no lease, so they are not unresolved submissions.
+ * Passing the same `referenceTimeMs` for every record is what makes the three
+ * buckets mutually exclusive and the totals add up.
+ */
+export function summarizeInFlightLeases(
+  records: readonly LeaseClassificationRecord[],
+  referenceTimeMs: number
+): InFlightLeaseCounts {
+  const counts: InFlightLeaseCounts = { ...EMPTY_LEASE_COUNTS };
+
+  for (const record of records) {
+    if (!isInFlightState(record.state)) continue;
+
+    if (!record.leaseExpiresAt) {
+      counts.unknownExpiry += 1;
+      continue;
+    }
+
+    const expiryMs = Date.parse(record.leaseExpiresAt);
+    if (!Number.isFinite(expiryMs)) {
+      counts.unknownExpiry += 1;
+    } else if (expiryMs <= referenceTimeMs) {
+      counts.expired += 1;
+    } else {
+      counts.active += 1;
+    }
+  }
+
+  return counts;
+}
+
+/**
+ * Reads lease metadata without touching the store: unlike `readStore`, it never
+ * creates the directory or an empty file, so an inspection cannot alter state.
+ */
+async function readLeaseRecordsForInspection(): Promise<LeaseClassificationRecord[]> {
+  let raw: string;
+  try {
+    raw = await fs.readFile(storePath, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+
+  const parsed = JSON.parse(raw) as Partial<IdempotencyStoreFile>;
+  return Object.entries(parsed?.records ?? {}).map(([key, value]) =>
+    normalizeFileRecord(value, "", key)
+  );
+}
+
+async function selectLeaseRecordsFromDb(pool: Pool): Promise<LeaseClassificationRecord[]> {
+  const result = await pool.query<{
+    state: string | null;
+    lease_expires_at: Date | string | null;
+  }>(
+    `SELECT state, lease_expires_at
+       FROM fortexa_submit_idempotency
+      WHERE state = 'in_flight'`
+  );
+
+  return result.rows.map((row) => ({
+    state: isInFlightState(row.state) ? "in_flight" : "settled",
+    leaseExpiresAt: toIso(row.lease_expires_at),
+  }));
+}
+
+/**
+ * Aggregates unresolved submission leases across both storage paths (Postgres
+ * and the JSON file store). It is read-only: no claim is taken, nothing is
+ * cleaned up, and no stored record is rewritten. Only counts leave this
+ * function, so keys, payloads, and payment data never reach the caller.
+ */
+export async function getInFlightLeaseSummary(
+  referenceTimeMs: number = Date.now()
+): Promise<InFlightLeaseCounts> {
+  const db = await runWithDatabase("summarizeInFlightLeases", async (pool) =>
+    summarizeInFlightLeases(await selectLeaseRecordsFromDb(pool), referenceTimeMs)
+  );
+
+  const fileCounts = summarizeInFlightLeases(
+    await readLeaseRecordsForInspection(),
+    referenceTimeMs
+  );
+
+  if (!db.available) {
+    return fileCounts;
+  }
+
+  // Both paths can hold unresolved claims when the process ran in fallback mode
+  // before Postgres became reachable, so the totals cover both.
+  return {
+    active: db.value.active + fileCounts.active,
+    expired: db.value.expired + fileCounts.expired,
+    unknownExpiry: db.value.unknownExpiry + fileCounts.unknownExpiry,
+  };
+}
+
 export async function putIdempotencyRecord(
   userId: string,
   idempotencyKey: string,

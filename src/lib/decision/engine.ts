@@ -8,6 +8,28 @@ import type {
   PolicyConfig,
 } from "@/lib/types/domain";
 
+/**
+ * Optional payment comparison carried by simulation and live decision calls.
+ * Kept exported here so existing simulation cases and callers share one type.
+ */
+export interface PaymentComparison {
+  asset: string;
+  amount: number | string;
+  destination: string;
+  memo?: string;
+  network?: string;
+}
+
+/** First policy trigger code, else first risk finding code, else reason code. */
+export function getPrimaryRuleId(result: DecisionResult): string | null {
+  return (
+    result.triggeredPolicies[0]?.code ??
+    result.riskFindings[0]?.code ??
+    result.reasonCode ??
+    null
+  );
+}
+
 function decideExplanation(result: DecisionResult): string {
   if (result.decision === "BLOCK") {
     return "Fortexa blocked this action because policy and security controls indicate a materially unsafe payment/tool operation.";
@@ -34,6 +56,7 @@ export async function evaluateDecision(
   action: AgentAction,
   policy: PolicyConfig,
   usage: DailyUsage,
+  _payment?: PaymentComparison,
 ): Promise<DecisionResult> {
   const policyResult = evaluatePolicy(action, policy, usage);
   // The analyzer and the blocklist are independent checks: an allow is only

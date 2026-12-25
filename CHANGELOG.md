@@ -18,13 +18,18 @@ When a pull request changes security-sensitive behavior (any item marked **chang
 - None yet.
 
 ### Policy
-- None yet.
+- **[Added]** Offline daily spending replay ([`src/lib/decision/replay.ts`](src/lib/decision/replay.ts)) that evaluates an ordered sample action list against one policy, reports before/after allowance and the first restrictive outcome, and never reads or writes stored usage.
+- **[Added]** Deterministic, budget-bounded scenario policy minimizer ([`src/lib/scenarios/minimize.ts`](src/lib/scenarios/minimize.ts), [`npm run scenario:minimize`](scripts/minimize-scenario-policy.ts)) that preserves a target decision and trigger, validates every candidate, and reports removed policy entries by original index.
+
+- **[Added]** Read-only batch preflight (`POST /api/decision/preflight`, Console "Batch preflight"): operators evaluate up to 50 actions against one fixed policy and usage snapshot; no payment, usage, audit or policy write. Sanitized exports omit submitted content (`src/lib/decision/batch-preflight.ts`).
+- **[Added]** Versioned tab-local policy draft recovery scoped to account and baseline revision, with validated restore/discard diff, stale-revision separation, and allow/block conflict diagnostics recomputed after restore ([`src/lib/policy/draft-recovery.ts`](src/lib/policy/draft-recovery.ts), [`src/components/policy-editor.tsx`](src/components/policy-editor.tsx)).
 
 ### Audit
-- None yet.
+- **[Added]** Server-side account-scoped spending comparison across two equal adjacent UTC windows with exact per-asset totals, duplicate reference handling, incomplete record counts and accessible table ([`src/lib/audit/spending-comparison.ts`](src/lib/audit/spending-comparison.ts), [`src/app/activity/page.tsx`](src/app/activity/page.tsx)).
 
 ### Payment
-- None yet.
+- **[Added]** Read-only Testnet reconciliation for submitted payments: `GET /api/stellar/transaction-status` resolves the transaction hash from the authenticated user's own audit entry and reports `confirmed`, `unsuccessful`, `not_found`, or `unavailable` with a bounded 5s Horizon timeout. The activity timeline exposes an on-demand check and refresh; no submission path is touched.
+- **[Added]** Normalized Horizon failure recovery actions, bounded read retry with cancellation, and separate last-successful observation in the wallet status card; payment submission is never retried ([`src/lib/utils/horizonErrors.ts`](src/lib/utils/horizonErrors.ts), [`src/components/wallet-status-card.tsx`](src/components/wallet-status-card.tsx)).
 
 ---
 
